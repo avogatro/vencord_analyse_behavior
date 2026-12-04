@@ -45,12 +45,18 @@ export interface FetchedDiscussion {
     targetMessages: RawDiscordMessage[];
     repliesFromOthers: Map<string, RawDiscordMessage[]>;
     resolvedParents: Map<string, RawDiscordMessage>;
+    precedingContext: Map<string, RawDiscordMessage>;
+    followingContext: Map<string, RawDiscordMessage>;
 }
 
 const PAGE_SIZE = 25;
 const PAGE_DELAY_MS = 600;
-const PARENT_FETCH_DELAY_MS = 350;
+const CONTEXT_FETCH_DELAY_MS = 350;
 const MAX_PARENT_FETCHES = 40;
+const MAX_PRECEDING_FETCHES = 25;
+const PRECEDING_WINDOW_MS = 20 * 60 * 1000; // 20 minutes
+const FOLLOWING_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
+const BURST_GAP_MS = 3 * 60 * 1000; // 3 minutes between consecutive target messages
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -97,10 +103,7 @@ function extractHits(searchBody: any): RawDiscordMessage[] {
     return hits;
 }
 
-function fromMessageStore(channelId: string, messageId: string): RawDiscordMessage | null {
-    const storeMsg = MessageStore.getMessage(channelId, messageId) as any;
-    if (!storeMsg) return null;
-
+function convertStoreMessage(storeMsg: any, fallbackChannelId: string): RawDiscordMessage {
     const ts = typeof storeMsg.timestamp === "string"
         ? storeMsg.timestamp
         : storeMsg.timestamp?.toISOString?.() ?? new Date().toISOString();
@@ -113,7 +116,7 @@ function fromMessageStore(channelId: string, messageId: string): RawDiscordMessa
 
     return {
         id: storeMsg.id,
-        channel_id: storeMsg.channel_id ?? channelId,
+        channel_id: storeMsg.channel_id ?? fallbackChannelId,
         author: {
             id: storeMsg.author?.id ?? "unknown",
             username: storeMsg.author?.username ?? "UnknownUser",
@@ -125,6 +128,12 @@ function fromMessageStore(channelId: string, messageId: string): RawDiscordMessa
         attachments: storeMsg.attachments,
         embeds: storeMsg.embeds
     };
+}
+
+function fromMessageStore(channelId: string, messageId: string): RawDiscordMessage | null {
+    const storeMsg = MessageStore.getMessage(channelId, messageId) as any;
+    if (!storeMsg) return null;
+    return convertStoreMessage(storeMsg, channelId);
 }
 
 export async function fetchUserDiscussion(options: {
@@ -183,14 +192,59 @@ export async function fetchUserDiscussion(options: {
 
     const repliesFromOthers = new Map<string, RawDiscordMessage[]>();
     const resolvedParents = new Map<string, RawDiscordMessage>();
+    const precedingContext = new Map<string, RawDiscordMessage>();
+    const followingContext = new Map<string, RawDiscordMessage>();
 
     if (includeReplies && targetMessages.length > 0) {
+        // Per-channel cache of contiguous messages to resolve reply-to, preceding, and following context
+        const channelCache = new Map<string, Map<string, RawDiscordMessage>>();
+        const contiguousCoveredIds = new Set<string>();
+        const nextCoveredIds = new Set<string>();
+
+        const addToChannelCache = (chId: string, msgs: RawDiscordMessage[], markContiguous: boolean) => {
+            let map = channelCache.get(chId);
+            if (!map) {
+                map = new Map();
+                channelCache.set(chId, map);
+            }
+            for (const m of msgs) {
+                if (m?.id && !map.has(m.id)) {
+                    map.set(m.id, m);
+                }
+            }
+            if (markContiguous && msgs.length > 1) {
+                // Sort oldest -> newest; track known predecessors (1..n-1) and known successors (0..n-2)
+                const ordered = [...msgs].sort((a, b) => {
+                    const diff = BigInt(a.id) - BigInt(b.id);
+                    return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+                });
+                for (let i = 1; i < ordered.length; i++) {
+                    contiguousCoveredIds.add(ordered[i].id);
+                }
+                for (let i = 0; i < ordered.length - 1; i++) {
+                    nextCoveredIds.add(ordered[i].id);
+                }
+            }
+        };
+
+        // Seed channel cache from MessageStore for all channels in targetMessages (0 API calls)
+        const targetChannels = new Set(targetMessages.map(m => m.channel_id));
+        for (const chId of targetChannels) {
+            const storeArray = (MessageStore.getMessages(chId) as any)?._array;
+            if (Array.isArray(storeArray) && storeArray.length > 0) {
+                const converted = storeArray.map((m: any) => convertStoreMessage(m, chId));
+                addToChannelCache(chId, converted, true);
+            }
+        }
+
         // Index target messages by ID for fast self-reply lookup
         const targetById = new Map<string, RawDiscordMessage>();
         for (const msg of targetMessages) {
             targetById.set(msg.id, msg);
+            addToChannelCache(msg.channel_id, [msg], false);
             if (msg.referenced_message) {
                 resolvedParents.set(msg.referenced_message.id, msg.referenced_message);
+                addToChannelCache(msg.referenced_message.channel_id, [msg.referenced_message], false);
             }
         }
 
@@ -221,7 +275,7 @@ export async function fetchUserDiscussion(options: {
             missingParents.push({ channelId: refChannelId, messageId: refId });
         }
 
-        // Sort by channel and message ID so nearby replies share the same 100-message window
+        // Sort by channel and message ID so nearby replies share the same 25-message window
         missingParents.sort((a, b) => {
             if (a.channelId !== b.channelId) return a.channelId.localeCompare(b.channelId);
             const diff = BigInt(a.messageId) - BigInt(b.messageId);
@@ -236,7 +290,7 @@ export async function fetchUserDiscussion(options: {
 
             parentApiCalls++;
             onProgress?.(`Resolving replied-to context (${i + 1}/${missingParents.length}, request ${parentApiCalls})...`);
-            await sleep(PARENT_FETCH_DELAY_MS);
+            await sleep(CONTEXT_FETCH_DELAY_MS);
 
             try {
                 const aroundList = await restGetWithRetry(`/channels/${refCh}/messages`, {
@@ -244,8 +298,9 @@ export async function fetchUserDiscussion(options: {
                     limit: 25
                 });
                 if (Array.isArray(aroundList)) {
-                    // Cache all 25 surrounding messages so nearby replies need 0 extra requests
-                    for (const m of aroundList as RawDiscordMessage[]) {
+                    const msgs = aroundList as RawDiscordMessage[];
+                    addToChannelCache(refCh, msgs, true);
+                    for (const m of msgs) {
                         if (m?.id && !resolvedParents.has(m.id)) {
                             resolvedParents.set(m.id, m);
                         }
@@ -253,6 +308,88 @@ export async function fetchUserDiscussion(options: {
                 }
             } catch {
                 // Message was genuinely deleted or inaccessible (403/404); skip gracefully
+            }
+        }
+
+        // 2b. Resolve immediately-preceding channel message for non-reply messages (when not in a same-user burst)
+        const chronoTargets = [...targetMessages].sort((a, b) => {
+            const diff = BigInt(a.id) - BigInt(b.id);
+            return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+        });
+
+        const lastTargetTimeByChannel = new Map<string, number>();
+        const precedingCandidates: RawDiscordMessage[] = [];
+
+        for (const msg of chronoTargets) {
+            const msgMs = Date.parse(msg.timestamp) || 0;
+            const prevTargetMs = lastTargetTimeByChannel.get(msg.channel_id);
+            lastTargetTimeByChannel.set(msg.channel_id, msgMs);
+
+            if (msg.message_reference?.message_id || msg.referenced_message) {
+                continue;
+            }
+            if (prevTargetMs !== undefined && msgMs - prevTargetMs <= BURST_GAP_MS) {
+                continue;
+            }
+            precedingCandidates.push(msg);
+        }
+
+        // Fetch most recent uncovered bursts first so recent debates always get context
+        const toFetchPreceding = [...precedingCandidates].reverse();
+        let precedingApiCalls = 0;
+
+        for (let i = 0; i < toFetchPreceding.length; i++) {
+            const msg = toFetchPreceding[i];
+            if (contiguousCoveredIds.has(msg.id)) continue;
+            if (precedingApiCalls >= MAX_PRECEDING_FETCHES) break;
+
+            precedingApiCalls++;
+            onProgress?.(`Fetching preceding channel context (${precedingApiCalls}/${Math.min(toFetchPreceding.length, MAX_PRECEDING_FETCHES)})...`);
+            await sleep(CONTEXT_FETCH_DELAY_MS);
+
+            try {
+                const aroundList = await restGetWithRetry(`/channels/${msg.channel_id}/messages`, {
+                    around: msg.id,
+                    limit: 25
+                });
+                if (Array.isArray(aroundList)) {
+                    const msgs = aroundList as RawDiscordMessage[];
+                    addToChannelCache(msg.channel_id, msgs, true);
+                    for (const m of msgs) {
+                        if (m?.id && !resolvedParents.has(m.id)) {
+                            resolvedParents.set(m.id, m);
+                        }
+                    }
+                }
+            } catch {
+                // Skip inaccessible channels gracefully
+            }
+        }
+
+        // Match each candidate to its immediate preceding message from another user within 20 minutes
+        for (const msg of precedingCandidates) {
+            if (!contiguousCoveredIds.has(msg.id)) continue;
+            const chMap = channelCache.get(msg.channel_id);
+            if (!chMap) continue;
+
+            const msgIdBig = BigInt(msg.id);
+            const msgMs = Date.parse(msg.timestamp) || 0;
+            let bestPrev: RawDiscordMessage | null = null;
+            let bestPrevIdBig = -1n;
+
+            for (const candidate of chMap.values()) {
+                const candIdBig = BigInt(candidate.id);
+                if (candIdBig < msgIdBig && candIdBig > bestPrevIdBig) {
+                    bestPrevIdBig = candIdBig;
+                    bestPrev = candidate;
+                }
+            }
+
+            if (bestPrev && bestPrev.author?.id !== userId) {
+                const prevMs = Date.parse(bestPrev.timestamp) || 0;
+                if (msgMs >= prevMs && msgMs - prevMs <= PRECEDING_WINDOW_MS) {
+                    precedingContext.set(msg.id, bestPrev);
+                }
             }
         }
 
@@ -316,7 +453,56 @@ export async function fetchUserDiscussion(options: {
             if (hits.length < PAGE_SIZE || reachedOlderThanWindow) break;
             replyOffset += PAGE_SIZE;
         }
+
+        // 4. Reuse cached channel windows (0 extra API calls) to attach immediate non-reply follow-up messages
+        const targetIndexByChannel = new Map<string, RawDiscordMessage[]>();
+        for (const msg of chronoTargets) {
+            const list = targetIndexByChannel.get(msg.channel_id) ?? [];
+            list.push(msg);
+            targetIndexByChannel.set(msg.channel_id, list);
+        }
+
+        for (const chMsgs of targetIndexByChannel.values()) {
+            for (let idx = 0; idx < chMsgs.length; idx++) {
+                const msg = chMsgs[idx];
+                if (!nextCoveredIds.has(msg.id)) continue;
+
+                // Only check the last message of a quick burst so we don't attach mid-burst noise
+                const nextTarget = chMsgs[idx + 1];
+                const msgMs = Date.parse(msg.timestamp) || 0;
+                if (nextTarget) {
+                    const nextTargetMs = Date.parse(nextTarget.timestamp) || 0;
+                    if (nextTargetMs - msgMs <= BURST_GAP_MS) continue;
+                }
+
+                const chMap = channelCache.get(msg.channel_id);
+                if (!chMap) continue;
+
+                const msgIdBig = BigInt(msg.id);
+                let bestNext: RawDiscordMessage | null = null;
+                let bestNextIdBig = -1n;
+
+                for (const candidate of chMap.values()) {
+                    const candIdBig = BigInt(candidate.id);
+                    if (candIdBig > msgIdBig && (bestNextIdBig === -1n || candIdBig < bestNextIdBig)) {
+                        bestNextIdBig = candIdBig;
+                        bestNext = candidate;
+                    }
+                }
+
+                if (!bestNext || bestNext.author?.id === userId) continue;
+
+                // Skip if this message is already included as an explicit Reply from Others
+                const existingReplies = repliesFromOthers.get(msg.id);
+                if (existingReplies?.some(r => r.id === bestNext!.id)) continue;
+
+                const nextMs = Date.parse(bestNext.timestamp) || 0;
+                if (nextMs >= msgMs && nextMs - msgMs <= FOLLOWING_WINDOW_MS) {
+                    followingContext.set(msg.id, bestNext);
+                }
+            }
+        }
     }
 
-    return { targetMessages, repliesFromOthers, resolvedParents };
+    return { targetMessages, repliesFromOthers, resolvedParents, precedingContext, followingContext };
 }

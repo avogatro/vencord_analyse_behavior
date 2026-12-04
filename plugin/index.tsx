@@ -7,25 +7,25 @@
 import "./styles.css";
 
 import { ApplicationCommandInputType, ApplicationCommandOptionType, findOption, sendBotMessage } from "@api/Commands";
+import { NavContextMenuPatchCallback } from "@api/ContextMenu";
 import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
 import definePlugin, { OptionType, PluginNative, PluginSettingComponentProps } from "@utils/types";
-import { GuildStore, React, showToast, TextArea, UserStore, useState } from "@webpack/common";
+import type { Channel, User } from "@vencord/discord-types";
+import { ChannelStore, GuildStore, Menu, React, SelectedChannelStore, SelectedGuildStore, showToast, TextArea, UserStore, useState } from "@webpack/common";
 
 import { DEFAULT_ANALYSIS_SKILL } from "./defaultSkill";
 import { fetchUserDiscussion } from "./fetcher";
 import { buildTranscript } from "./formatter";
-import { createAnalysisController, openAnalysisModal } from "./ResultModal";
+import { AnalysisSession, createAnalysisController, openAnalysisModal } from "./ResultModal";
 
 const Native = VencordNative.pluginHelpers.AnalyseBehavior as PluginNative<typeof import("./native")>;
 
-let lastAnalysis: {
-    title: string;
-    subscribe: ReturnType<typeof createAnalysisController>["subscribe"];
-    onResend: () => void;
-} | null = null;
+const MAX_HISTORY = 5;
+const analysisHistory: AnalysisSession[] = [];
+let sessionCounter = 1;
 
 export const settings = definePluginSettings({
     provider: {
@@ -46,6 +46,11 @@ export const settings = definePluginSettings({
         description: "Gemini model name (e.g., gemini-3.5-flash-lite, gemini-3.8-flash, gemini-4-hydrogen)",
         default: "gemini-3.8-flash"
     },
+    geminiFallbackModel: {
+        type: OptionType.STRING,
+        description: "Fallback Gemini model if primary hits 503/429 after retries (leave blank to disable)",
+        default: "gemini-3.5-flash-lite"
+    },
     ollamaUrl: {
         type: OptionType.STRING,
         description: "Ollama base URL (used when Provider is Ollama)",
@@ -53,7 +58,7 @@ export const settings = definePluginSettings({
     },
     ollamaModel: {
         type: OptionType.STRING,
-        description: "Ollama model name (e.g., gemma4:latest, qwen3.5:9b)",
+        description: "Ollama model name (e.g., gemma4:latest, qwen3.6:35b-a3b)",
         default: "gemma4:latest"
     },
     ollamaNumCtx: {
@@ -116,11 +121,260 @@ function SkillPromptEditor({ setValue }: PluginSettingComponentProps) {
     );
 }
 
+async function startAnalysis(params: {
+    userId: string;
+    msgCount: number;
+    skip: number;
+    scope: "server" | "channel";
+    includeReplies: boolean;
+    guildId?: string;
+    channelId: string;
+    channelName?: string;
+}) {
+    const { userId, msgCount, skip, scope, includeReplies, guildId, channelId, channelName } = params;
+
+    const targetUser = UserStore.getUser(userId);
+    const targetDisplayName = targetUser
+        ? (targetUser.globalName ? `${targetUser.globalName} (@${targetUser.username})` : `@${targetUser.username}`)
+        : userId;
+    const shortName = targetUser?.globalName || targetUser?.username || userId.slice(0, 8);
+
+    const guildName = guildId ? (GuildStore.getGuild(guildId)?.name ?? "Server") : "Direct Message";
+    const resolvedChannelName = channelName || ChannelStore.getChannel(channelId)?.name || channelId;
+    const scopeLabel = !guildId
+        ? "Direct Message"
+        : scope === "server"
+            ? `Server: ${guildName}`
+            : `Channel: #${resolvedChannelName} (${guildName})`;
+
+    const controller = createAnalysisController();
+    let cachedTranscript = "";
+    let cachedMsgCount = 0;
+    let isRunning = false;
+
+    const runLlmAnalysis = async (transcript: string, fetchedCount: number) => {
+        isRunning = true;
+        try {
+            const provider = settings.store.provider || "gemini";
+            controller.update({
+                status: "loading",
+                error: undefined,
+                progress: `Analyzing ${fetchedCount} messages with ${provider === "ollama" ? "Ollama" : "Gemini"}...`,
+                transcript
+            });
+
+            const baseSkill = settings.store.analysisSkillPrompt?.trim() || DEFAULT_ANALYSIS_SKILL;
+            const extraFocus = settings.store.customFocus?.trim();
+            const systemPrompt = extraFocus
+                ? `${baseSkill}\n\n### Additional User Focus\n${extraFocus}`
+                : baseSkill;
+
+            const result = provider === "ollama"
+                ? await Native.analyzeWithOllama(
+                    settings.store.ollamaUrl,
+                    settings.store.ollamaModel,
+                    settings.store.ollamaNumCtx,
+                    systemPrompt,
+                    transcript
+                )
+                : await Native.analyzeWithGemini(
+                    settings.store.geminiApiKey,
+                    settings.store.geminiModel,
+                    settings.store.geminiFallbackModel,
+                    systemPrompt,
+                    transcript
+                );
+
+            if (!result.ok) {
+                controller.update({
+                    status: "error",
+                    transcript,
+                    error: result.error || "LLM analysis failed."
+                });
+                if (!controller.isModalOpen()) {
+                    showToast("Behaviour analysis failed — run /lastanalysis to view or resend.");
+                }
+                return;
+            }
+
+            controller.update({
+                status: "done",
+                report: result.text,
+                usedModel: result.usedModel,
+                transcript
+            });
+            if (!controller.isModalOpen()) {
+                showToast("Behaviour analysis ready — run /lastanalysis to view.");
+            }
+        } catch (err: any) {
+            controller.update({
+                status: "error",
+                transcript,
+                error: err?.message ? `${err.message}` : String(err)
+            });
+            if (!controller.isModalOpen()) {
+                showToast("Behaviour analysis failed — run /lastanalysis to view or resend.");
+            }
+        } finally {
+            isRunning = false;
+        }
+    };
+
+    const runFullPipeline = async () => {
+        isRunning = true;
+        controller.update({
+            status: "loading",
+            error: undefined,
+            progress: "Fetching messages from Discord..."
+        });
+
+        try {
+            const discussion = await fetchUserDiscussion({
+                guildId,
+                channelId,
+                userId,
+                msgCount,
+                skip,
+                scope,
+                includeReplies,
+                onProgress: progress => controller.update({ progress })
+            });
+
+            if (discussion.targetMessages.length === 0) {
+                isRunning = false;
+                controller.update({
+                    status: "error",
+                    error: skip > 0
+                        ? `No messages found for ${targetDisplayName} in ${scopeLabel} after skipping ${skip} messages.`
+                        : `No messages found for ${targetDisplayName} in ${scopeLabel}.`
+                });
+                return;
+            }
+
+            cachedMsgCount = discussion.targetMessages.length;
+            cachedTranscript = buildTranscript({
+                targetUserId: userId,
+                targetDisplayName,
+                scopeLabel,
+                skip,
+                discussion,
+                anonymize: settings.store.anonymizeUsernames
+            });
+
+            await runLlmAnalysis(cachedTranscript, cachedMsgCount);
+        } catch (err: any) {
+            isRunning = false;
+            controller.update({
+                status: "error",
+                error: err?.message ? `${err.message}` : String(err)
+            });
+        }
+    };
+
+    const handleResend = () => {
+        if (isRunning) return;
+        if (cachedTranscript) {
+            void runLlmAnalysis(cachedTranscript, cachedMsgCount);
+        } else {
+            void runFullPipeline();
+        }
+    };
+
+    const sessionId = `ab-${sessionCounter++}`;
+    const session: AnalysisSession = {
+        id: sessionId,
+        label: `@${shortName} (${msgCount}${skip > 0 ? `, +${skip}` : ""})`,
+        title: `Behavior Analysis — ${targetDisplayName}`,
+        subscribe: controller.subscribe,
+        onResend: handleResend
+    };
+
+    analysisHistory.unshift(session);
+    if (analysisHistory.length > MAX_HISTORY) {
+        analysisHistory.length = MAX_HISTORY;
+    }
+
+    openAnalysisModal([...analysisHistory], sessionId);
+    await runFullPipeline();
+}
+
+interface UserContextProps {
+    channel?: Channel;
+    guildId?: string;
+    user?: User;
+}
+
+const userContextMenuPatch: NavContextMenuPatchCallback = (children, { user, channel, guildId }: UserContextProps) => {
+    if (!user) return;
+
+    const resolvedChannelId = channel?.id ?? SelectedChannelStore.getChannelId();
+    if (!resolvedChannelId) return;
+
+    const resolvedGuildId = guildId ?? channel?.guild_id ?? SelectedGuildStore.getGuildId() ?? undefined;
+    const resolvedChannelName = channel?.name ?? ChannelStore.getChannel(resolvedChannelId)?.name;
+
+    children.push(
+        <Menu.MenuItem
+            id="vc-analyse-behavior"
+            label="Analyse Behavior"
+        >
+            <Menu.MenuItem
+                id="vc-ab-server-100"
+                label={resolvedGuildId ? "Whole Server (Last 100)" : "This DM (Last 100)"}
+                action={() => void startAnalysis({
+                    userId: user.id,
+                    msgCount: 100,
+                    skip: 0,
+                    scope: "server",
+                    includeReplies: true,
+                    guildId: resolvedGuildId,
+                    channelId: resolvedChannelId,
+                    channelName: resolvedChannelName
+                })}
+            />
+            {resolvedGuildId && (
+                <Menu.MenuItem
+                    id="vc-ab-channel-100"
+                    label="Current Channel (Last 100)"
+                    action={() => void startAnalysis({
+                        userId: user.id,
+                        msgCount: 100,
+                        skip: 0,
+                        scope: "channel",
+                        includeReplies: true,
+                        guildId: resolvedGuildId,
+                        channelId: resolvedChannelId,
+                        channelName: resolvedChannelName
+                    })}
+                />
+            )}
+            <Menu.MenuItem
+                id="vc-ab-server-250"
+                label={resolvedGuildId ? "Whole Server (Last 250)" : "This DM (Last 250)"}
+                action={() => void startAnalysis({
+                    userId: user.id,
+                    msgCount: 250,
+                    skip: 0,
+                    scope: "server",
+                    includeReplies: true,
+                    guildId: resolvedGuildId,
+                    channelId: resolvedChannelId,
+                    channelName: resolvedChannelName
+                })}
+            />
+        </Menu.MenuItem>
+    );
+};
+
 export default definePlugin({
     name: "AnalyseBehavior",
     description: "Analyze a user's recent Discord messages and replies for bad-faith debate tactics using Gemini or Ollama.",
     authors: [{ name: "LocalUser", id: 0n }],
     settings,
+
+    contextMenus: {
+        "user-context": userContextMenuPatch
+    },
 
     commands: [
         {
@@ -158,7 +412,7 @@ export default definePlugin({
                 },
                 {
                     name: "includereplies",
-                    description: "Include messages they replied to and replies from others (default: true)",
+                    description: "Include replies and surrounding channel context (default: true)",
                     type: ApplicationCommandOptionType.BOOLEAN,
                     required: false
                 }
@@ -178,175 +432,30 @@ export default definePlugin({
                 const scope = (findOption<string>(args, "scope") ?? "server") as "server" | "channel";
                 const includeReplies = findOption<boolean>(args, "includereplies") ?? true;
 
-                const targetUser = UserStore.getUser(userId);
-                const targetDisplayName = targetUser
-                    ? (targetUser.globalName ? `${targetUser.globalName} (@${targetUser.username})` : `@${targetUser.username}`)
-                    : userId;
-
-                const guildId = ctx.guild?.id;
-                const guildName = guildId ? (GuildStore.getGuild(guildId)?.name ?? "Server") : "Direct Message";
-                const scopeLabel = !guildId
-                    ? "Direct Message"
-                    : scope === "server"
-                        ? `Server: ${guildName}`
-                        : `Channel: #${ctx.channel.name} (${guildName})`;
-
-                const controller = createAnalysisController();
-                let cachedTranscript = "";
-                let cachedMsgCount = 0;
-                let isRunning = false;
-
-                const runLlmAnalysis = async (transcript: string, fetchedCount: number) => {
-                    isRunning = true;
-                    try {
-                        const provider = settings.store.provider || "gemini";
-                        controller.update({
-                            status: "loading",
-                            error: undefined,
-                            progress: `Analyzing ${fetchedCount} messages with ${provider === "ollama" ? "Ollama" : "Gemini"}...`,
-                            transcript
-                        });
-
-                        const baseSkill = settings.store.analysisSkillPrompt?.trim() || DEFAULT_ANALYSIS_SKILL;
-                        const extraFocus = settings.store.customFocus?.trim();
-                        const systemPrompt = extraFocus
-                            ? `${baseSkill}\n\n### Additional User Focus\n${extraFocus}`
-                            : baseSkill;
-
-                        const result = provider === "ollama"
-                            ? await Native.analyzeWithOllama(
-                                settings.store.ollamaUrl,
-                                settings.store.ollamaModel,
-                                settings.store.ollamaNumCtx,
-                                systemPrompt,
-                                transcript
-                            )
-                            : await Native.analyzeWithGemini(
-                                settings.store.geminiApiKey,
-                                settings.store.geminiModel,
-                                systemPrompt,
-                                transcript
-                            );
-
-                        if (!result.ok) {
-                            controller.update({
-                                status: "error",
-                                transcript,
-                                error: result.error || "LLM analysis failed."
-                            });
-                            if (!controller.isModalOpen()) {
-                                showToast("Behaviour analysis failed — run /lastanalysis to view or resend.");
-                            }
-                            return;
-                        }
-
-                        controller.update({
-                            status: "done",
-                            report: result.text,
-                            transcript
-                        });
-                        if (!controller.isModalOpen()) {
-                            showToast("Behaviour analysis ready — run /lastanalysis to view.");
-                        }
-                    } catch (err: any) {
-                        controller.update({
-                            status: "error",
-                            transcript,
-                            error: err?.message ? `${err.message}` : String(err)
-                        });
-                    } finally {
-                        isRunning = false;
-                    }
-                };
-
-                const runFullPipeline = async () => {
-                    isRunning = true;
-                    controller.update({
-                        status: "loading",
-                        error: undefined,
-                        progress: "Fetching messages from Discord..."
-                    });
-
-                    try {
-                        const discussion = await fetchUserDiscussion({
-                            guildId,
-                            channelId: ctx.channel.id,
-                            userId,
-                            msgCount,
-                            skip,
-                            scope,
-                            includeReplies,
-                            onProgress: progress => controller.update({ progress })
-                        });
-
-                        if (discussion.targetMessages.length === 0) {
-                            isRunning = false;
-                            controller.update({
-                                status: "error",
-                                error: skip > 0
-                                    ? `No messages found for ${targetDisplayName} in ${scopeLabel} after skipping ${skip} messages.`
-                                    : `No messages found for ${targetDisplayName} in ${scopeLabel}.`
-                            });
-                            return;
-                        }
-
-                        cachedMsgCount = discussion.targetMessages.length;
-                        cachedTranscript = buildTranscript({
-                            targetUserId: userId,
-                            targetDisplayName,
-                            scopeLabel,
-                            skip,
-                            discussion,
-                            anonymize: settings.store.anonymizeUsernames
-                        });
-
-                        await runLlmAnalysis(cachedTranscript, cachedMsgCount);
-                    } catch (err: any) {
-                        isRunning = false;
-                        controller.update({
-                            status: "error",
-                            error: err?.message ? `${err.message}` : String(err)
-                        });
-                    }
-                };
-
-                const handleResend = () => {
-                    if (isRunning) return;
-                    if (cachedTranscript) {
-                        void runLlmAnalysis(cachedTranscript, cachedMsgCount);
-                    } else {
-                        void runFullPipeline();
-                    }
-                };
-
-                const modalTitle = `Behavior Analysis — ${targetDisplayName}`;
-                lastAnalysis = {
-                    title: modalTitle,
-                    subscribe: controller.subscribe,
-                    onResend: handleResend
-                };
-
-                openAnalysisModal(
-                    modalTitle,
-                    controller.subscribe,
-                    handleResend
-                );
-
-                await runFullPipeline();
+                await startAnalysis({
+                    userId,
+                    msgCount,
+                    skip,
+                    scope,
+                    includeReplies,
+                    guildId: ctx.guild?.id,
+                    channelId: ctx.channel.id,
+                    channelName: ctx.channel.name
+                });
             }
         },
         {
             name: "lastanalysis",
-            description: "Reopen the most recent /analysebehavior result or in-progress modal",
+            description: "Reopen recent /analysebehavior results (up to last 5 runs)",
             inputType: ApplicationCommandInputType.BUILT_IN,
             execute(_args, ctx) {
-                if (!lastAnalysis) {
+                if (analysisHistory.length === 0) {
                     sendBotMessage(ctx.channel.id, {
-                        content: "No previous analysis in this session yet. Run `/analysebehavior` first."
+                        content: "No previous analysis in this session yet. Run `/analysebehavior` or right-click a user first."
                     });
                     return;
                 }
-                openAnalysisModal(lastAnalysis.title, lastAnalysis.subscribe, lastAnalysis.onResend);
+                openAnalysisModal([...analysisHistory], analysisHistory[0].id);
             }
         }
     ]

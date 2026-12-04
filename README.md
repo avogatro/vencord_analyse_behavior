@@ -1,51 +1,60 @@
 # Vencord AnalyseBehavior Plugin
 
-A local-only Vencord userplugin that adds `/analysebehavior` to Discord so you can analyze a user's recent messages (plus reply-to and reply-from context) for bad-faith debate tactics using **Gemini API** or **Ollama**.
+A local-only Vencord userplugin that adds `/analysebehavior` and `/lastanalysis` to Discord so you can analyze a user's recent messages (plus explicit replies and preceding non-reply channel context) for bad-faith debate tactics using **Gemini API** or **Ollama**.
 
-Nothing is ever posted to Discord—the analysis is displayed in a local popup modal with **Copy Report** and **Copy Transcript** buttons.
+Nothing is ever posted to Discord—the analysis is displayed in a themed local popup modal with **Analysis Report** (rendered Markdown), **Raw Transcript**, **Copy Report**, **Copy Transcript**, and **Resend / Retry** buttons.
 
 ---
 
 ## Files
-* `plugin/` — Vencord userplugin source (`index.tsx`, `fetcher.ts`, `formatter.ts`, `native.ts`, `ResultModal.tsx`, `defaultSkill.ts`, `styles.css`).
-* `sync_to_vencord.ps1` — Copies `plugin/` into `<Vencord>/src/userplugins/analyseBehavior`.
+* `plugin/` — Vencord userplugin source:
+  * `index.tsx` — Slash commands (`/analysebehavior`, `/lastanalysis`), plugin settings, `SkillPromptEditor`, and modal orchestration.
+  * `fetcher.ts` — Discord search pagination (`author_id`, `replied_to_user_id`), missing reply-parent resolution (`MessageStore` + `around` `limit: 25`), and preceding channel message context (`20` min window).
+  * `formatter.ts` — Chronological transcript builder, `@mention` resolution, and optional username anonymization.
+  * `defaultSkill.ts` — Built-in 3-axis bad-faith debate analysis skill (Epistemic Bad Faith, Rhetorical Sophistry, Psychological Manipulation).
+  * `native.ts` — Electron main-process HTTP client for Gemini API and Ollama.
+  * `ResultModal.tsx` & `styles.css` — Discord-themed modal UI with Markdown report rendering, formatted transcript view, copy actions, and **Resend**.
+* `sync_to_vencord.ps1` — Copies `plugin/` into `<VencordPath>\src\userplugins\analyseBehavior` and optionally runs `pnpm build`.
+* `agent.md` — Project concept, architecture, and progress log.
 
 ---
 
 ## First-Time Setup (From-Source Vencord)
 Custom `userplugins` require a from-source Vencord build rather than the prebuilt installer.
 
+> **Important (Windows):** Clone Vencord onto a **local NTFS drive** (such as `E:\Vencord` or `C:\dev\Vencord`), **not** inside `G:\My Drive\...`, because Google Drive's virtual filesystem breaks `pnpm` symlinks with `EPERM`.
+
 1. **Install prerequisites:** Node.js (LTS) and `pnpm` (`npm install -g pnpm`).
 2. **Clone & install Vencord:**
    ```powershell
-   cd "g:\My Drive\projects"
+   cd E:\
    git clone https://github.com/Vendicated/Vencord.git
-   cd Vencord
+   cd E:\Vencord
    pnpm install
    ```
-3. **Copy this plugin into Vencord:**
+3. **Sync & build this plugin into Vencord:**
    ```powershell
    cd "g:\My Drive\projects\vencord_analyse_behavior"
-   .\sync_to_vencord.ps1
+   .\sync_to_vencord.ps1 -VencordPath "E:\Vencord" -Build
    ```
-   *(If your Vencord repo is somewhere else, pass `-VencordPath "C:\path\to\Vencord"`. You can also pass `-Build` to run `pnpm build` automatically.)*
-4. **Build & inject into Discord:**
+4. **Inject into Discord (first time only):**
    ```powershell
-   cd "g:\My Drive\projects\Vencord"
-   pnpm build
+   cd E:\Vencord
    pnpm inject
    ```
-   Choose your Discord installation when prompted, then restart Discord.
+   Choose your Discord installation when prompted, then restart Discord. (After future plugin edits, just re-run `.\sync_to_vencord.ps1 -VencordPath "E:\Vencord" -Build` and press `Ctrl + R` in Discord.)
 
 ---
 
 ## Usage
 1. Open **Discord Settings → Vencord → Plugins**, enable **AnalyseBehavior**, and click its ⚙️ icon to configure:
    * **Provider:** `Gemini API` or `Ollama (Local)`
-   * **Gemini API Key & Model** (e.g., `gemini-2.5-flash`) or **Ollama URL & Model** (e.g., `http://localhost:11434`, `llama3.1:8b`, `num_ctx: 32768`)
-   * **Anonymize Usernames** (optional)
-   * **Analysis Skill (System Prompt):** Edit directly in settings anytime to refine your bad-faith rubric.
-2. In any server or DM channel, run:
+   * **Gemini API Key, Model & Fallback** (default: `gemini-3.8-flash`, fallback: `gemini-3.5-flash-lite` on 503/429)
+   * **Ollama URL, Model & Context (`num_ctx`)** (defaults: `http://localhost:11434`, `gemma4:latest`, `32768`)
+   * **Anonymize Usernames** (replaces names with `TargetUser`, `OtherUser_1`, etc.)
+   * **Custom Focus (Optional):** Short extra rules appended to the skill prompt.
+   * **Analysis Skill (System Prompt):** Editable anytime, with a **Reset to Built-in Default** button (leaving it blank also uses the built-in default automatically).
+2. Right-click any username in chat or the member list → **Analyse Behavior** (Whole Server 100, Current Channel 100, or Whole Server 250), **or** run:
    ```
    /analysebehavior user:@someone
    ```
@@ -53,5 +62,7 @@ Custom `userplugins` require a from-source Vencord build rather than the prebuil
    * `msgcount` — Number of target messages to fetch (default `100`, max `250`)
    * `skip` — Skip the most recent X messages from this user (default `0`, max `9975`)
    * `scope` — `Whole Server` (default) or `Current Channel`
-   * `includereplies` — Include reply-to and reply-from context (default `true`)
-3. If you click outside or close the popup modal, run **`/lastanalysis`** anytime to reopen the most recent analysis (even while it is still running in the background).
+   * `includereplies` — Include reply-to, reply-from, preceding, and follow-up channel context (default `true`)
+3. **Reopen, History, Save & Resend:**
+   * Run **`/lastanalysis`** anytime to reopen and switch between your last **5** analyses (even while running in the background).
+   * Click **Save .md** to download the Markdown report, or **Resend** / **Resend to LLM** if an LLM request errors.

@@ -112,6 +112,13 @@ export function buildTranscript(options: {
             lines.push(`  ↳ Replying to ${parentAuthor} [${formatTimestamp(parentMsg.timestamp)}]: "${parentBody}"`);
         } else if (msg.message_reference?.message_id) {
             lines.push(`  ↳ Replying to [deleted or inaccessible message ${msg.message_reference.message_id}]`);
+        } else {
+            const prevMsg = discussion.precedingContext?.get(msg.id);
+            if (prevMsg) {
+                const prevAuthor = getAuthorName(prevMsg.author);
+                const prevBody = formatMessageBody(prevMsg).slice(0, 350);
+                lines.push(`  ↑ Preceding msg from ${prevAuthor} [${formatTimestamp(prevMsg.timestamp)}]: "${prevBody}"`);
+            }
         }
 
         lines.push(`[${time}] [${channelTag}] ${author}: ${formatMessageBody(msg)}`);
@@ -125,6 +132,12 @@ export function buildTranscript(options: {
                 const replier = getAuthorName(reply.author);
                 lines.push(`  ↩ Reply from ${replier} [${formatTimestamp(reply.timestamp)}]: "${formatMessageBody(reply)}"`);
             }
+        }
+
+        const nextMsg = discussion.followingContext?.get(msg.id);
+        if (nextMsg) {
+            const nextAuthor = getAuthorName(nextMsg.author);
+            lines.push(`  ↓ Next msg from ${nextAuthor} [${formatTimestamp(nextMsg.timestamp)}]: "${formatMessageBody(nextMsg).slice(0, 350)}"`);
         }
 
         lines.push("");
