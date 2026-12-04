@@ -8,9 +8,9 @@ import { Button } from "@components/Button";
 import ErrorBoundary from "@components/ErrorBoundary";
 import { Heading } from "@components/Heading";
 import { copyWithToast } from "@utils/discord";
-import { ModalCloseButton, ModalContent, ModalFooter, ModalHeader, ModalProps, ModalRoot, ModalSize, openModal } from "@utils/modal";
 import { saveFile } from "@utils/web";
-import { Parser, React, showToast, useEffect, useState } from "@webpack/common";
+import type { RenderModalProps } from "@vencord/discord-types";
+import { Modal, openModal, Parser, React, showToast, useEffect, useState } from "@webpack/common";
 
 export interface AnalysisState {
     status: "loading" | "done" | "error";
@@ -119,7 +119,7 @@ function AnalysisModal({
     sessions,
     initialSessionId
 }: {
-    modalProps: ModalProps;
+    modalProps: RenderModalProps;
     sessions: AnalysisSession[];
     initialSessionId: string;
 }) {
@@ -149,19 +149,50 @@ function AnalysisModal({
         const dateTag = new Date().toISOString().slice(0, 10);
         const filename = `behaviour-${sanitizeFileSlug(activeSession.label)}-${dateTag}.md`;
         saveFile(new File([body], filename, { type: "text/markdown;charset=utf-8" }));
-        showToast(`Saved ${filename}`);
+        showToast({ text: `Saved ${filename}`, variant: "success" });
     };
 
-    return (
-        <ModalRoot {...modalProps} size={ModalSize.LARGE}>
-            <ModalHeader>
-                <Heading tag="h2" style={{ margin: 0, flexGrow: 1 }}>
-                    {activeSession?.title ?? "Behavior Analysis"}
-                </Heading>
-                <ModalCloseButton onClick={modalProps.onClose} />
-            </ModalHeader>
+    const actions = [
+        {
+            text: "Close",
+            variant: "secondary" as const,
+            onClick: modalProps.onClose
+        },
+        ...(activeSession?.onResend ? [{
+            text: state.transcript ? "Resend" : "Retry",
+            variant: "secondary" as const,
+            disabled: state.status === "loading",
+            onClick: activeSession.onResend
+        }] : []),
+        {
+            text: "Save .md",
+            variant: "secondary" as const,
+            disabled: !state.report && !state.transcript,
+            onClick: handleSaveMarkdown
+        },
+        {
+            text: "Copy Transcript",
+            variant: "secondary" as const,
+            disabled: !state.transcript,
+            onClick: () => copyWithToast(state.transcript, "Raw transcript copied to clipboard!")
+        },
+        {
+            text: "Copy Report",
+            variant: "primary" as const,
+            disabled: !state.report,
+            onClick: () => copyWithToast(state.report, "Analysis report copied to clipboard!")
+        }
+    ];
 
-            <ModalContent className="vc-ab-content">
+    return (
+        <Modal
+            {...modalProps}
+            title={activeSession?.title ?? "Behavior Analysis"}
+            subtitle={state.usedModel ? `Model: ${state.usedModel}` : undefined}
+            size="lg"
+            actions={actions}
+        >
+            <div className="vc-ab-content">
                 {sessions.length > 1 && (
                     <div className="vc-ab-history-bar">
                         <span className="vc-ab-history-label">History:</span>
@@ -226,11 +257,6 @@ function AnalysisModal({
                             >
                                 Raw Transcript
                             </Button>
-                            {state.usedModel && (
-                                <span className="vc-ab-model-badge">
-                                    Model: {state.usedModel}
-                                </span>
-                            )}
                         </div>
 
                         {activeTab === "report" ? (
@@ -242,56 +268,8 @@ function AnalysisModal({
                         )}
                     </>
                 )}
-            </ModalContent>
-
-            <ModalFooter>
-                <div className="vc-ab-footer">
-                    <div className="vc-ab-footer-actions">
-                        <Button
-                            size="small"
-                            variant="primary"
-                            disabled={!state.report}
-                            onClick={() => copyWithToast(state.report, "Analysis report copied to clipboard!")}
-                        >
-                            Copy Report
-                        </Button>
-                        <Button
-                            size="small"
-                            variant="secondary"
-                            disabled={!state.transcript}
-                            onClick={() => copyWithToast(state.transcript, "Raw transcript copied to clipboard!")}
-                        >
-                            Copy Transcript
-                        </Button>
-                        <Button
-                            size="small"
-                            variant="secondary"
-                            disabled={!state.report && !state.transcript}
-                            onClick={handleSaveMarkdown}
-                        >
-                            Save .md
-                        </Button>
-                        {activeSession?.onResend && (
-                            <Button
-                                size="small"
-                                variant="secondary"
-                                disabled={state.status === "loading"}
-                                onClick={activeSession.onResend}
-                            >
-                                {state.transcript ? "Resend" : "Retry"}
-                            </Button>
-                        )}
-                    </div>
-                    <Button
-                        size="small"
-                        variant="link"
-                        onClick={modalProps.onClose}
-                    >
-                        Close
-                    </Button>
-                </div>
-            </ModalFooter>
-        </ModalRoot>
+            </div>
+        </Modal>
     );
 }
 

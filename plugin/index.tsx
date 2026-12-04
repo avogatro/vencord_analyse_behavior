@@ -95,7 +95,7 @@ function SkillPromptEditor({ setValue }: PluginSettingComponentProps) {
     const handleReset = () => {
         setDraft(DEFAULT_ANALYSIS_SKILL);
         setValue(DEFAULT_ANALYSIS_SKILL);
-        showToast("Analysis skill prompt reset to built-in default!");
+        showToast({ text: "Analysis skill prompt reset to built-in default!", variant: "success" });
     };
 
     return (
@@ -192,7 +192,7 @@ async function startAnalysis(params: {
                     error: result.error || "LLM analysis failed."
                 });
                 if (!controller.isModalOpen()) {
-                    showToast("Behaviour analysis failed — run /lastanalysis to view or resend.");
+                    showToast({ text: "Behaviour analysis failed — run /lastanalysis to view or resend.", variant: "critical" });
                 }
                 return;
             }
@@ -204,7 +204,7 @@ async function startAnalysis(params: {
                 transcript
             });
             if (!controller.isModalOpen()) {
-                showToast("Behaviour analysis ready — run /lastanalysis to view.");
+                showToast({ text: "Behaviour analysis ready — run /lastanalysis to view.", variant: "success" });
             }
         } catch (err: any) {
             controller.update({
@@ -213,7 +213,7 @@ async function startAnalysis(params: {
                 error: err?.message ? `${err.message}` : String(err)
             });
             if (!controller.isModalOpen()) {
-                showToast("Behaviour analysis failed — run /lastanalysis to view or resend.");
+                showToast({ text: "Behaviour analysis failed — run /lastanalysis to view or resend.", variant: "critical" });
             }
         } finally {
             isRunning = false;
