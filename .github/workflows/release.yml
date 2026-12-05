@@ -85,16 +85,20 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" AnalyseBehavior-Vencord.zip --clobber
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" AnalyseBehavior-Vencord.zip --repo "${{ github.repository }}" --clobber
           else
             if [[ "$PRERELEASE" == "true" ]]; then
               gh release create "$TAG" AnalyseBehavior-Vencord.zip \
+                --repo "${{ github.repository }}" \
+                --target "${{ github.sha }}" \
                 --title "AnalyseBehavior Prebuilt ($TAG)" \
                 --notes "Prebuilt Vencord bundle with the AnalyseBehavior plugin included (no Node.js or compiling required). Download, extract to a permanent folder, and run install.cmd (Windows) or ./install.sh (macOS/Linux)." \
                 --prerelease
             else
               gh release create "$TAG" AnalyseBehavior-Vencord.zip \
+                --repo "${{ github.repository }}" \
+                --target "${{ github.sha }}" \
                 --title "AnalyseBehavior $TAG" \
                 --notes "Prebuilt Vencord bundle with the AnalyseBehavior plugin included (no Node.js or compiling required). Download, extract to a permanent folder, and run install.cmd (Windows) or ./install.sh (macOS/Linux)."
             fi
