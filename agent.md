@@ -46,7 +46,7 @@ Build a **read-only, client-side Vencord plugin** (`AnalyseBehavior`) to analyze
 ### Completed
 * [x] Defined slash command parameters, scope, and dual-provider spec.
 * [x] Implemented full plugin in `plugin/` (`index.tsx`, `fetcher.ts`, `formatter.ts`, `native.ts`, `defaultSkill.ts`, `ResultModal.tsx`, `styles.css`).
-* [x] Created `sync_to_vencord.ps1` (syntax validated; builds cleanly against `E:\Vencord`).
+* [x] Created `sync_to_vencord.ps1` (syntax validated; builds cleanly against Vencord).
 * [x] Live-tested in Discord with Gemini & Ollama.
 * [x] Added missing-parent resolution (`around` `limit: 25`), `@mention` resolution, preceding channel context (`↑ Preceding msg`), and follow-up context (`↓ Next msg`).
 * [x] Upgraded skill to 3-axis rubric with Initiated vs. Reciprocated split scoring (proportional pushback not penalized) + `SkillPromptEditor` reset button + `customFocus`.

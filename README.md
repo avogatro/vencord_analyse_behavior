@@ -22,27 +22,31 @@ Nothing is ever posted to Discord—the analysis is displayed in a themed local 
 ## First-Time Setup (From-Source Vencord)
 Custom `userplugins` require a from-source Vencord build rather than the prebuilt installer.
 
-> **Important (Windows):** Clone Vencord onto a **local NTFS drive** (such as `E:\Vencord` or `C:\dev\Vencord`), **not** inside `G:\My Drive\...`, because Google Drive's virtual filesystem breaks `pnpm` symlinks with `EPERM`.
+> **Important (Windows):** Clone Vencord onto a **local NTFS drive** (such as `C:\dev\Vencord`), **not** inside a cloud-synced virtual drive (Google Drive / OneDrive), because virtual filesystems often break `pnpm` symlinks with `EPERM`.
 
 1. **Install prerequisites:** Node.js (LTS) and `pnpm` (`npm install -g pnpm`).
 2. **Clone & install Vencord:**
    ```powershell
-   cd E:\
+   mkdir C:\dev
+   cd C:\dev
    git clone https://github.com/Vendicated/Vencord.git
-   cd E:\Vencord
+   cd C:\dev\Vencord
    pnpm install
    ```
 3. **Sync & build this plugin into Vencord:**
    ```powershell
-   cd "g:\My Drive\projects\vencord_analyse_behavior"
-   .\sync_to_vencord.ps1 -VencordPath "E:\Vencord" -Build
+   cd <path-to-this-repo>
+   .\sync_to_vencord.ps1 -VencordPath "C:\dev\Vencord" -Build
    ```
+   *(You can also set `$env:VENCORD_PATH` so you don't need to pass `-VencordPath` each time.)*
 4. **Inject into Discord (first time only):**
    ```powershell
-   cd E:\Vencord
+   cd C:\dev\Vencord
    pnpm inject
    ```
-   Choose your Discord installation when prompted, then restart Discord. (After future plugin edits, just re-run `.\sync_to_vencord.ps1 -VencordPath "E:\Vencord" -Build` and press `Ctrl + R` in Discord.)
+   Choose your Discord installation when prompted, then restart Discord. (After future plugin edits, just re-run `.\sync_to_vencord.ps1 -Build` and press `Ctrl + R` in Discord.)
+
+*(Optional for VS Code IntelliSense: copy `tsconfig.example.json` to `tsconfig.json` and adjust the `../Vencord` paths to match your local Vencord clone.)*
 
 ---
 

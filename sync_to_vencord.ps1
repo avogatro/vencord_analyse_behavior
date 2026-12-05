@@ -1,5 +1,5 @@
 param(
-    [string]$VencordPath = "g:\My Drive\projects\Vencord",
+    [string]$VencordPath = $(if ($env:VENCORD_PATH) { $env:VENCORD_PATH } else { "C:\dev\Vencord" }),
     [switch]$Build
 )
 
@@ -11,7 +11,7 @@ if (-not (Test-Path $SourceDir)) {
 }
 
 if (-not (Test-Path (Join-Path $VencordPath "src"))) {
-    Write-Error "Vencord repo not found at '$VencordPath'. Clone it first or pass -VencordPath <path-to-Vencord>."
+    Write-Error "Vencord repo not found at '$VencordPath'. Clone it first or pass -VencordPath <path-to-Vencord> (or set `$env:VENCORD_PATH)."
 }
 
 $UserPluginsDir = Join-Path $VencordPath "src\userplugins"

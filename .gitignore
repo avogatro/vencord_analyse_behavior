@@ -1,0 +1,14 @@
+# Local test transcripts & logs
+tests/
+*.log
+
+# Environment / API key files
+.env
+.env.*
+
+# Machine-specific TypeScript path config (copy tsconfig.example.json -> tsconfig.json)
+tsconfig.json
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
