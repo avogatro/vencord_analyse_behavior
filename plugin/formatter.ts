@@ -14,16 +14,7 @@ function formatTimestamp(iso: string): string {
     return d.toISOString().replace("T", " ").slice(0, 16) + " UTC";
 }
 
-export function buildTranscript(options: {
-    targetUserId: string;
-    targetDisplayName: string;
-    scopeLabel: string;
-    skip?: number;
-    discussion: FetchedDiscussion;
-    anonymize: boolean;
-}): string {
-    const { targetUserId, targetDisplayName, scopeLabel, skip = 0, discussion, anonymize } = options;
-
+function createFormatContext(anonymize: boolean, targetUserId?: string) {
     const userAliasMap = new Map<string, string>();
     let otherCounter = 1;
 
@@ -32,10 +23,10 @@ export function buildTranscript(options: {
         if (!anonymize) {
             return user.global_name ? `${user.global_name} (@${user.username})` : `@${user.username}`;
         }
-        if (user.id === targetUserId) return "TargetUser";
+        if (targetUserId && user.id === targetUserId) return "TargetUser";
         let alias = userAliasMap.get(user.id);
         if (!alias) {
-            alias = `OtherUser_${otherCounter++}`;
+            alias = targetUserId ? `OtherUser_${otherCounter++}` : `User_${otherCounter++}`;
             userAliasMap.set(user.id, alias);
         }
         return alias;
@@ -44,10 +35,10 @@ export function buildTranscript(options: {
     const getMentionLabel = (mentionedId: string): string => {
         const cached = UserStore.getUser(mentionedId);
         if (anonymize) {
-            if (mentionedId === targetUserId) return "@TargetUser";
+            if (targetUserId && mentionedId === targetUserId) return "@TargetUser";
             let alias = userAliasMap.get(mentionedId);
             if (!alias) {
-                alias = `OtherUser_${otherCounter++}`;
+                alias = targetUserId ? `OtherUser_${otherCounter++}` : `User_${otherCounter++}`;
                 userAliasMap.set(mentionedId, alias);
             }
             return `@${alias}`;
@@ -80,6 +71,20 @@ export function buildTranscript(options: {
 
         return parts.length > 0 ? parts.join(" ") : "[Empty / Non-text message]";
     };
+
+    return { getAuthorName, formatMessageBody, getAliasCount: () => userAliasMap.size };
+}
+
+export function buildTranscript(options: {
+    targetUserId: string;
+    targetDisplayName: string;
+    scopeLabel: string;
+    skip?: number;
+    discussion: FetchedDiscussion;
+    anonymize: boolean;
+}): string {
+    const { targetUserId, targetDisplayName, scopeLabel, skip = 0, discussion, anonymize } = options;
+    const { getAuthorName, formatMessageBody } = createFormatContext(anonymize, targetUserId);
 
     // Sort oldest -> newest so the LLM reads the discussion chronologically
     const sorted = [...discussion.targetMessages].sort((a, b) =>
@@ -140,6 +145,52 @@ export function buildTranscript(options: {
             lines.push(`  ↓ Next msg from ${nextAuthor} [${formatTimestamp(nextMsg.timestamp)}]: "${formatMessageBody(nextMsg).slice(0, 350)}"`);
         }
 
+        lines.push("");
+    }
+
+    return lines.join("\n");
+}
+
+export function buildChannelTranscript(options: {
+    channelLabel: string;
+    skip?: number;
+    messages: RawDiscordMessage[];
+    anonymize: boolean;
+}): string {
+    const { channelLabel, skip = 0, messages, anonymize } = options;
+    const { getAuthorName, formatMessageBody } = createFormatContext(anonymize);
+
+    const sorted = [...messages].sort((a, b) =>
+        a.timestamp.localeCompare(b.timestamp)
+    );
+
+    const participantIds = new Set<string>();
+    for (const msg of sorted) {
+        if (msg.author?.id) participantIds.add(msg.author.id);
+    }
+
+    const lines: string[] = [
+        `# Discord Channel Discussion Transcript`,
+        `Channel: ${channelLabel}`,
+        ...(skip > 0 ? [`Skipped Most Recent: ${skip} messages`] : []),
+        `Messages Analyzed: ${sorted.length}`,
+        `Participants: ${participantIds.size}`,
+        `---`
+    ];
+
+    for (const msg of sorted) {
+        const time = formatTimestamp(msg.timestamp);
+        const author = getAuthorName(msg.author);
+
+        if (msg.referenced_message) {
+            const parentAuthor = getAuthorName(msg.referenced_message.author);
+            const parentBody = formatMessageBody(msg.referenced_message).slice(0, 350);
+            lines.push(`  ↳ Replying to ${parentAuthor} [${formatTimestamp(msg.referenced_message.timestamp)}]: "${parentBody}"`);
+        } else if (msg.message_reference?.message_id) {
+            lines.push(`  ↳ Replying to [deleted or inaccessible message ${msg.message_reference.message_id}]`);
+        }
+
+        lines.push(`[${time}] ${author}: ${formatMessageBody(msg)}`);
         lines.push("");
     }
 

@@ -1,6 +1,6 @@
 # Vencord AnalyseBehavior Plugin
 
-A local-only Vencord userplugin that adds `/analysebehavior` and `/lastanalysis` to Discord so you can analyze a user's recent messages (plus explicit replies and preceding non-reply channel context) for bad-faith debate tactics using **Gemini API** or **Ollama**.
+A local-only Vencord userplugin that adds `/analysebehavior`, `/analysechannel`, and `/lastanalysis` to Discord so you can analyze a user's messages or an entire channel/thread for bad-faith debate tactics using **Gemini API** or **Ollama**.
 
 Nothing is ever posted to Discord—the analysis is displayed in a themed local popup modal with **Analysis Report** (rendered Markdown), **Raw Transcript**, **Copy Report**, **Copy Transcript**, and **Resend / Retry** buttons.
 
@@ -53,8 +53,8 @@ Custom `userplugins` require a from-source Vencord build rather than the prebuil
    * **Ollama URL, Model & Context (`num_ctx`)** (defaults: `http://localhost:11434`, `gemma4:latest`, `32768`)
    * **Anonymize Usernames** (replaces names with `TargetUser`, `OtherUser_1`, etc.)
    * **Custom Focus (Optional):** Short extra rules appended to the skill prompt.
-   * **Analysis Skill (System Prompt):** Editable anytime, with a **Reset to Built-in Default** button (leaving it blank also uses the built-in default automatically).
-2. Right-click any username in chat or the member list → **Analyse Behavior** (Whole Server 100, Current Channel 100, or Whole Server 250), **or** run:
+   * **User & Channel Analysis Skills:** Both `/analysebehavior` and `/analysechannel` prompts are editable in settings, each with a **Reset to Built-in Default** button.
+2. **Analyze a single user:** Right-click any username in chat or the member list → **Analyse Behavior** (Whole Server 100, Current Channel 100, or Whole Server 250), **or** run:
    ```
    /analysebehavior user:@someone
    ```
@@ -63,6 +63,15 @@ Custom `userplugins` require a from-source Vencord build rather than the prebuil
    * `skip` — Skip the most recent X messages from this user (default `0`, max `9975`)
    * `scope` — `Whole Server` (default) or `Current Channel`
    * `includereplies` — Include reply-to, reply-from, preceding, and follow-up channel context (default `true`)
-3. **Reopen, History, Save & Resend:**
+3. **Analyze an entire channel or thread:** Right-click any channel/thread → **Analyse Channel**, **or** run:
+   ```
+   /analysechannel
+   ```
+   Optional parameters:
+   * `channel` — Channel/thread picker (defaults to current channel)
+   * `channelid` — Raw channel/thread ID (overrides `channel` if provided)
+   * `skip` — Skip the most recent X messages (default `0`, max `5000`)
+   * `msgcount` — Number of messages to analyze (default `250`, max `250`)
+4. **Reopen, History, Save & Resend:**
    * Run **`/lastanalysis`** anytime to reopen and switch between your last **5** analyses (even while running in the background).
    * Click **Save .md** to download the Markdown report, or **Resend** / **Resend to LLM** if an LLM request errors.

@@ -506,3 +506,56 @@ export async function fetchUserDiscussion(options: {
 
     return { targetMessages, repliesFromOthers, resolvedParents, precedingContext, followingContext };
 }
+
+export interface FetchedChannelSlice {
+    messages: RawDiscordMessage[];
+    totalFetchedBeforeSlice: number;
+}
+
+export async function fetchChannelMessages(options: {
+    channelId: string;
+    msgCount: number;
+    skip?: number;
+    onProgress?: (status: string) => void;
+}): Promise<FetchedChannelSlice> {
+    const { channelId, msgCount, skip = 0, onProgress } = options;
+    const cleanSkip = Math.max(0, Math.floor(skip));
+    const cleanCount = Math.min(250, Math.max(1, Math.floor(msgCount)));
+    const targetTotal = cleanSkip + cleanCount;
+
+    const collected: RawDiscordMessage[] = [];
+    const seenIds = new Set<string>();
+    let beforeId: string | undefined;
+
+    while (collected.length < targetTotal) {
+        onProgress?.(`Fetching channel messages (${Math.min(collected.length, targetTotal)}/${targetTotal})...`);
+
+        const query: Record<string, string | number> = { limit: 100 };
+        if (beforeId) query.before = beforeId;
+
+        const batch = await restGetWithRetry(`/channels/${channelId}/messages`, query);
+        if (!Array.isArray(batch) || batch.length === 0) break;
+
+        for (const msg of batch as RawDiscordMessage[]) {
+            if (msg?.id && !seenIds.has(msg.id)) {
+                seenIds.add(msg.id);
+                collected.push(msg);
+            }
+        }
+
+        const oldestInBatch = (batch as RawDiscordMessage[])[batch.length - 1];
+        if (!oldestInBatch?.id || oldestInBatch.id === beforeId || batch.length < 100) {
+            break;
+        }
+        beforeId = oldestInBatch.id;
+
+        if (collected.length < targetTotal) {
+            await sleep(CONTEXT_FETCH_DELAY_MS);
+        }
+    }
+
+    return {
+        messages: collected.slice(cleanSkip, cleanSkip + cleanCount),
+        totalFetchedBeforeSlice: collected.length
+    };
+}

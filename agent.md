@@ -21,8 +21,13 @@ Build a **read-only, client-side Vencord plugin** (`AnalyseBehavior`) to analyze
   * `skip` *(optional, `INTEGER`, default `0`, max `9975`)* — Skip the most recent X messages (for paginating older history in chunks).
   * `scope` *(optional, `STRING`, default `server`)* — `Whole Server` or `Current Channel`.
   * `includereplies` *(optional, `BOOLEAN`, default `true`)* — Includes `Replying to` parents, `Reply from` responses, and `Preceding msg` context.
+* **`/analysechannel`** (local-only Vencord built-in command)
+  * `channel` *(optional, `CHANNEL`)* — Channel/thread to analyze (defaults to current channel).
+  * `channelid` *(optional, `STRING`)* — Raw channel/thread ID (overrides `channel`).
+  * `skip` *(optional, `INTEGER`, default `0`, max `5000`)* — Skip the most recent X messages.
+  * `msgcount` *(optional, `INTEGER`, default `250`, max `250`)* — Number of messages to fetch via `/channels/{id}/messages?limit=100`.
 * **`/lastanalysis`** (local-only Vencord built-in command)
-  * Reopens the most recent `/analysebehavior` modal (even if dismissed while running, errored, or finished).
+  * Reopens recent `/analysebehavior` or `/analysechannel` modals (up to last 5 runs).
 
 ### Pipeline
 1. **Fetch (`plugin/fetcher.ts`):**
@@ -45,7 +50,7 @@ Build a **read-only, client-side Vencord plugin** (`AnalyseBehavior`) to analyze
 * [x] Live-tested in Discord with Gemini & Ollama.
 * [x] Added missing-parent resolution (`around` `limit: 25`), `@mention` resolution, preceding channel context (`↑ Preceding msg`), and follow-up context (`↓ Next msg`).
 * [x] Upgraded skill to 3-axis rubric with Initiated vs. Reciprocated split scoring (proportional pushback not penalized) + `SkillPromptEditor` reset button + `customFocus`.
-* [x] Added `skip` pagination, **Resend / Retry**, **Save .md**, 5-run session history in `/lastanalysis`, Gemini `503`/`429` retry + fallback model, right-click **Analyse Behavior** user context menu, and Discord theme styling + Markdown report rendering.
+* [x] Added `/analysechannel` (`channel`, `channelid`, `skip`, `msgcount`), `/channels/{id}/messages` sequential paging, `DEFAULT_CHANNEL_ANALYSIS_SKILL`, and right-click **Analyse Channel** (`channel-context`, `thread-context`, `gdm-context`) menus.
 
 ### Remaining / Potential Future Ideas
 * Optional chunked map-reduce mode for analyzing >250 messages or smaller local context windows.

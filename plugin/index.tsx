@@ -12,13 +12,14 @@ import { definePluginSettings } from "@api/Settings";
 import { Button } from "@components/Button";
 import { Heading } from "@components/Heading";
 import { Paragraph } from "@components/Paragraph";
-import definePlugin, { OptionType, PluginNative, PluginSettingComponentProps } from "@utils/types";
+import definePlugin, { OptionType, PluginNative } from "@utils/types";
 import type { Channel, User } from "@vencord/discord-types";
+import { ChannelType } from "@vencord/discord-types/enums";
 import { ChannelStore, GuildStore, Menu, React, SelectedChannelStore, SelectedGuildStore, showToast, TextArea, UserStore, useState } from "@webpack/common";
 
-import { DEFAULT_ANALYSIS_SKILL } from "./defaultSkill";
-import { fetchUserDiscussion } from "./fetcher";
-import { buildTranscript } from "./formatter";
+import { DEFAULT_ANALYSIS_SKILL, DEFAULT_CHANNEL_ANALYSIS_SKILL } from "./defaultSkill";
+import { fetchChannelMessages, fetchUserDiscussion } from "./fetcher";
+import { buildChannelTranscript, buildTranscript } from "./formatter";
 import { AnalysisSession, createAnalysisController, openAnalysisModal } from "./ResultModal";
 
 const Native = VencordNative.pluginHelpers.AnalyseBehavior as PluginNative<typeof import("./native")>;
@@ -26,6 +27,13 @@ const Native = VencordNative.pluginHelpers.AnalyseBehavior as PluginNative<typeo
 const MAX_HISTORY = 5;
 const analysisHistory: AnalysisSession[] = [];
 let sessionCounter = 1;
+
+const NON_TEXT_CONTAINER_TYPES = new Set<number>([
+    ChannelType.GUILD_CATEGORY,
+    ChannelType.GUILD_DIRECTORY,
+    ChannelType.GUILD_FORUM,
+    ChannelType.GUILD_MEDIA
+]);
 
 export const settings = definePluginSettings({
     provider: {
@@ -63,29 +71,62 @@ export const settings = definePluginSettings({
     },
     ollamaNumCtx: {
         type: OptionType.NUMBER,
-        description: "Ollama context window size (num_ctx). Keep >= 16384 for 100 messages.",
+        description: "Ollama context window size (num_ctx). Keep >= 16384 for 100-250 messages.",
         default: 32768
     },
     anonymizeUsernames: {
         type: OptionType.BOOLEAN,
-        description: "Replace usernames with TargetUser / OtherUser_1 before sending to the LLM",
+        description: "Replace usernames with TargetUser / User_1 before sending to the LLM",
         default: false
     },
     customFocus: {
         type: OptionType.STRING,
-        description: "Optional extra focus/rules appended to the analysis skill (e.g., 'Watch for sealioning or rule-lawyering')",
+        description: "Optional extra focus/rules appended to both analysis skills (e.g., 'Watch for sealioning or rule-lawyering')",
         default: ""
     },
     analysisSkillPrompt: {
         type: OptionType.COMPONENT,
         default: DEFAULT_ANALYSIS_SKILL,
-        component: SkillPromptEditor
+        component: ({ setValue }) => (
+            <SkillPromptEditor
+                title="User Analysis Skill (/analysebehavior)"
+                description="Defines how a single user's behavior is analyzed. Leave blank to use the built-in default automatically."
+                settingKey="analysisSkillPrompt"
+                defaultPrompt={DEFAULT_ANALYSIS_SKILL}
+                setValue={setValue}
+            />
+        )
+    },
+    channelSkillPrompt: {
+        type: OptionType.COMPONENT,
+        default: DEFAULT_CHANNEL_ANALYSIS_SKILL,
+        component: ({ setValue }) => (
+            <SkillPromptEditor
+                title="Channel Analysis Skill (/analysechannel)"
+                description="Defines how multi-participant channel/thread discussions are analyzed. Leave blank to use the built-in default automatically."
+                settingKey="channelSkillPrompt"
+                defaultPrompt={DEFAULT_CHANNEL_ANALYSIS_SKILL}
+                setValue={setValue}
+            />
+        )
     }
 });
 
-function SkillPromptEditor({ setValue }: PluginSettingComponentProps) {
-    const initial = settings.store.analysisSkillPrompt;
-    const [draft, setDraft] = useState<string>(initial ?? DEFAULT_ANALYSIS_SKILL);
+function SkillPromptEditor({
+    title,
+    description,
+    settingKey,
+    defaultPrompt,
+    setValue
+}: {
+    title: string;
+    description: string;
+    settingKey: "analysisSkillPrompt" | "channelSkillPrompt";
+    defaultPrompt: string;
+    setValue: (val: any) => void;
+}) {
+    const initial = settings.store[settingKey];
+    const [draft, setDraft] = useState<string>(initial ?? defaultPrompt);
 
     const handleChange = (val: string) => {
         setDraft(val);
@@ -93,23 +134,23 @@ function SkillPromptEditor({ setValue }: PluginSettingComponentProps) {
     };
 
     const handleReset = () => {
-        setDraft(DEFAULT_ANALYSIS_SKILL);
-        setValue(DEFAULT_ANALYSIS_SKILL);
-        showToast({ text: "Analysis skill prompt reset to built-in default!", variant: "success" });
+        setDraft(defaultPrompt);
+        setValue(defaultPrompt);
+        showToast({ text: `${title} reset to built-in default!`, variant: "success" });
     };
 
     return (
         <div>
             <Heading tag="h5" style={{ marginBottom: 4 }}>
-                Analysis Skill (System Prompt)
+                {title}
             </Heading>
             <Paragraph style={{ marginBottom: 8, opacity: 0.8 }}>
-                Defines how bad-faith behavior is analyzed. If left empty, the built-in default skill is used automatically at runtime.
+                {description}
             </Paragraph>
             <TextArea
                 value={draft}
                 placeholder="Leave blank to use built-in default skill, or click Reset to Default below..."
-                rows={12}
+                rows={10}
                 onChange={handleChange}
             />
             <div style={{ marginTop: 8, display: "flex", gap: 8 }}>
@@ -121,31 +162,13 @@ function SkillPromptEditor({ setValue }: PluginSettingComponentProps) {
     );
 }
 
-async function startAnalysis(params: {
-    userId: string;
-    msgCount: number;
-    skip: number;
-    scope: "server" | "channel";
-    includeReplies: boolean;
-    guildId?: string;
-    channelId: string;
-    channelName?: string;
+async function runAnalysisSession(options: {
+    label: string;
+    title: string;
+    getBaseSkill: () => string;
+    fetchAndFormat: (onProgress: (msg: string) => void) => Promise<{ transcript: string; messageCount: number; emptyError?: string }>;
 }) {
-    const { userId, msgCount, skip, scope, includeReplies, guildId, channelId, channelName } = params;
-
-    const targetUser = UserStore.getUser(userId);
-    const targetDisplayName = targetUser
-        ? (targetUser.globalName ? `${targetUser.globalName} (@${targetUser.username})` : `@${targetUser.username}`)
-        : userId;
-    const shortName = targetUser?.globalName || targetUser?.username || userId.slice(0, 8);
-
-    const guildName = guildId ? (GuildStore.getGuild(guildId)?.name ?? "Server") : "Direct Message";
-    const resolvedChannelName = channelName || ChannelStore.getChannel(channelId)?.name || channelId;
-    const scopeLabel = !guildId
-        ? "Direct Message"
-        : scope === "server"
-            ? `Server: ${guildName}`
-            : `Channel: #${resolvedChannelName} (${guildName})`;
+    const { label, title, getBaseSkill, fetchAndFormat } = options;
 
     const controller = createAnalysisController();
     let cachedTranscript = "";
@@ -163,7 +186,7 @@ async function startAnalysis(params: {
                 transcript
             });
 
-            const baseSkill = settings.store.analysisSkillPrompt?.trim() || DEFAULT_ANALYSIS_SKILL;
+            const baseSkill = getBaseSkill();
             const extraFocus = settings.store.customFocus?.trim();
             const systemPrompt = extraFocus
                 ? `${baseSkill}\n\n### Additional User Focus\n${extraFocus}`
@@ -192,7 +215,7 @@ async function startAnalysis(params: {
                     error: result.error || "LLM analysis failed."
                 });
                 if (!controller.isModalOpen()) {
-                    showToast({ text: "Behaviour analysis failed — run /lastanalysis to view or resend.", variant: "critical" });
+                    showToast({ text: "Analysis failed — run /lastanalysis to view or resend.", variant: "critical" });
                 }
                 return;
             }
@@ -204,7 +227,7 @@ async function startAnalysis(params: {
                 transcript
             });
             if (!controller.isModalOpen()) {
-                showToast({ text: "Behaviour analysis ready — run /lastanalysis to view.", variant: "success" });
+                showToast({ text: "Analysis ready — run /lastanalysis to view.", variant: "success" });
             }
         } catch (err: any) {
             controller.update({
@@ -213,7 +236,7 @@ async function startAnalysis(params: {
                 error: err?.message ? `${err.message}` : String(err)
             });
             if (!controller.isModalOpen()) {
-                showToast({ text: "Behaviour analysis failed — run /lastanalysis to view or resend.", variant: "critical" });
+                showToast({ text: "Analysis failed — run /lastanalysis to view or resend.", variant: "critical" });
             }
         } finally {
             isRunning = false;
@@ -229,38 +252,21 @@ async function startAnalysis(params: {
         });
 
         try {
-            const discussion = await fetchUserDiscussion({
-                guildId,
-                channelId,
-                userId,
-                msgCount,
-                skip,
-                scope,
-                includeReplies,
-                onProgress: progress => controller.update({ progress })
-            });
+            const { transcript, messageCount, emptyError } = await fetchAndFormat(progress =>
+                controller.update({ progress })
+            );
 
-            if (discussion.targetMessages.length === 0) {
+            if (messageCount === 0 || !transcript) {
                 isRunning = false;
                 controller.update({
                     status: "error",
-                    error: skip > 0
-                        ? `No messages found for ${targetDisplayName} in ${scopeLabel} after skipping ${skip} messages.`
-                        : `No messages found for ${targetDisplayName} in ${scopeLabel}.`
+                    error: emptyError || "No messages found."
                 });
                 return;
             }
 
-            cachedMsgCount = discussion.targetMessages.length;
-            cachedTranscript = buildTranscript({
-                targetUserId: userId,
-                targetDisplayName,
-                scopeLabel,
-                skip,
-                discussion,
-                anonymize: settings.store.anonymizeUsernames
-            });
-
+            cachedMsgCount = messageCount;
+            cachedTranscript = transcript;
             await runLlmAnalysis(cachedTranscript, cachedMsgCount);
         } catch (err: any) {
             isRunning = false;
@@ -283,8 +289,8 @@ async function startAnalysis(params: {
     const sessionId = `ab-${sessionCounter++}`;
     const session: AnalysisSession = {
         id: sessionId,
-        label: `@${shortName} (${msgCount}${skip > 0 ? `, +${skip}` : ""})`,
-        title: `Behavior Analysis — ${targetDisplayName}`,
+        label,
+        title,
         subscribe: controller.subscribe,
         onResend: handleResend
     };
@@ -296,6 +302,125 @@ async function startAnalysis(params: {
 
     openAnalysisModal([...analysisHistory], sessionId);
     await runFullPipeline();
+}
+
+async function startUserAnalysis(params: {
+    userId: string;
+    msgCount: number;
+    skip: number;
+    scope: "server" | "channel";
+    includeReplies: boolean;
+    guildId?: string;
+    channelId: string;
+    channelName?: string;
+}) {
+    const { userId, msgCount, skip, scope, includeReplies, guildId, channelId, channelName } = params;
+
+    const targetUser = UserStore.getUser(userId);
+    const targetDisplayName = targetUser
+        ? (targetUser.globalName ? `${targetUser.globalName} (@${targetUser.username})` : `@${targetUser.username}`)
+        : userId;
+    const shortName = targetUser?.globalName || targetUser?.username || userId.slice(0, 8);
+
+    const guildName = guildId ? (GuildStore.getGuild(guildId)?.name ?? "Server") : "Direct Message";
+    const resolvedChannelName = channelName || ChannelStore.getChannel(channelId)?.name || channelId;
+    const scopeLabel = !guildId
+        ? "Direct Message"
+        : scope === "server"
+            ? `Server: ${guildName}`
+            : `Channel: #${resolvedChannelName} (${guildName})`;
+
+    await runAnalysisSession({
+        label: `@${shortName} (${msgCount}${skip > 0 ? `, +${skip}` : ""})`,
+        title: `Behavior Analysis — ${targetDisplayName}`,
+        getBaseSkill: () => settings.store.analysisSkillPrompt?.trim() || DEFAULT_ANALYSIS_SKILL,
+        fetchAndFormat: async onProgress => {
+            const discussion = await fetchUserDiscussion({
+                guildId,
+                channelId,
+                userId,
+                msgCount,
+                skip,
+                scope,
+                includeReplies,
+                onProgress
+            });
+
+            if (discussion.targetMessages.length === 0) {
+                return {
+                    transcript: "",
+                    messageCount: 0,
+                    emptyError: skip > 0
+                        ? `No messages found for ${targetDisplayName} in ${scopeLabel} after skipping ${skip} messages.`
+                        : `No messages found for ${targetDisplayName} in ${scopeLabel}.`
+                };
+            }
+
+            const transcript = buildTranscript({
+                targetUserId: userId,
+                targetDisplayName,
+                scopeLabel,
+                skip,
+                discussion,
+                anonymize: settings.store.anonymizeUsernames
+            });
+
+            return { transcript, messageCount: discussion.targetMessages.length };
+        }
+    });
+}
+
+async function startChannelAnalysis(params: {
+    channelId: string;
+    msgCount: number;
+    skip: number;
+}) {
+    const { channelId, msgCount, skip } = params;
+    const channelObj = ChannelStore.getChannel(channelId);
+    const guildName = channelObj?.guild_id ? GuildStore.getGuild(channelObj.guild_id)?.name : undefined;
+    const shortChannel = channelObj?.name ? `#${channelObj.name}` : `ch:${channelId.slice(-6)}`;
+    const channelLabel = guildName ? `${shortChannel} (${guildName})` : shortChannel;
+
+    await runAnalysisSession({
+        label: `${shortChannel.slice(0, 18)} (${msgCount}${skip > 0 ? `, +${skip}` : ""})`,
+        title: `Channel Analysis — ${channelLabel}`,
+        getBaseSkill: () => settings.store.channelSkillPrompt?.trim() || DEFAULT_CHANNEL_ANALYSIS_SKILL,
+        fetchAndFormat: async onProgress => {
+            if (channelObj && NON_TEXT_CONTAINER_TYPES.has(channelObj.type)) {
+                return {
+                    transcript: "",
+                    messageCount: 0,
+                    emptyError: `${shortChannel} is a Forum/Media/Category container without direct messages. Open or select a specific post/thread or text channel.`
+                };
+            }
+
+            const slice = await fetchChannelMessages({
+                channelId,
+                msgCount,
+                skip,
+                onProgress
+            });
+
+            if (slice.messages.length === 0) {
+                return {
+                    transcript: "",
+                    messageCount: 0,
+                    emptyError: skip > 0
+                        ? `No messages found in ${channelLabel} after skipping ${skip} messages (total available: ${slice.totalFetchedBeforeSlice}).`
+                        : `No messages found in ${channelLabel}.`
+                };
+            }
+
+            const transcript = buildChannelTranscript({
+                channelLabel,
+                skip,
+                messages: slice.messages,
+                anonymize: settings.store.anonymizeUsernames
+            });
+
+            return { transcript, messageCount: slice.messages.length };
+        }
+    });
 }
 
 interface UserContextProps {
@@ -321,7 +446,7 @@ const userContextMenuPatch: NavContextMenuPatchCallback = (children, { user, cha
             <Menu.MenuItem
                 id="vc-ab-server-100"
                 label={resolvedGuildId ? "Whole Server (Last 100)" : "This DM (Last 100)"}
-                action={() => void startAnalysis({
+                action={() => void startUserAnalysis({
                     userId: user.id,
                     msgCount: 100,
                     skip: 0,
@@ -336,7 +461,7 @@ const userContextMenuPatch: NavContextMenuPatchCallback = (children, { user, cha
                 <Menu.MenuItem
                     id="vc-ab-channel-100"
                     label="Current Channel (Last 100)"
-                    action={() => void startAnalysis({
+                    action={() => void startUserAnalysis({
                         userId: user.id,
                         msgCount: 100,
                         skip: 0,
@@ -351,7 +476,7 @@ const userContextMenuPatch: NavContextMenuPatchCallback = (children, { user, cha
             <Menu.MenuItem
                 id="vc-ab-server-250"
                 label={resolvedGuildId ? "Whole Server (Last 250)" : "This DM (Last 250)"}
-                action={() => void startAnalysis({
+                action={() => void startUserAnalysis({
                     userId: user.id,
                     msgCount: 250,
                     skip: 0,
@@ -366,14 +491,60 @@ const userContextMenuPatch: NavContextMenuPatchCallback = (children, { user, cha
     );
 };
 
+interface ChannelContextProps {
+    channel?: Channel;
+}
+
+const channelContextMenuPatch: NavContextMenuPatchCallback = (children, { channel }: ChannelContextProps) => {
+    if (!channel || NON_TEXT_CONTAINER_TYPES.has(channel.type)) return;
+
+    children.push(
+        <Menu.MenuItem
+            id="vc-analyse-channel"
+            label="Analyse Channel"
+        >
+            <Menu.MenuItem
+                id="vc-ac-250"
+                label="Last 250 Messages"
+                action={() => void startChannelAnalysis({
+                    channelId: channel.id,
+                    msgCount: 250,
+                    skip: 0
+                })}
+            />
+            <Menu.MenuItem
+                id="vc-ac-100"
+                label="Last 100 Messages"
+                action={() => void startChannelAnalysis({
+                    channelId: channel.id,
+                    msgCount: 100,
+                    skip: 0
+                })}
+            />
+            <Menu.MenuItem
+                id="vc-ac-250-skip250"
+                label="Older 250 (Skip 250)"
+                action={() => void startChannelAnalysis({
+                    channelId: channel.id,
+                    msgCount: 250,
+                    skip: 250
+                })}
+            />
+        </Menu.MenuItem>
+    );
+};
+
 export default definePlugin({
     name: "AnalyseBehavior",
-    description: "Analyze a user's recent Discord messages and replies for bad-faith debate tactics using Gemini or Ollama.",
+    description: "Analyze a user's messages or an entire channel/thread for bad-faith debate tactics using Gemini or Ollama.",
     authors: [{ name: "LocalUser", id: 0n }],
     settings,
 
     contextMenus: {
-        "user-context": userContextMenuPatch
+        "user-context": userContextMenuPatch,
+        "channel-context": channelContextMenuPatch,
+        "thread-context": channelContextMenuPatch,
+        "gdm-context": channelContextMenuPatch
     },
 
     commands: [
@@ -432,7 +603,7 @@ export default definePlugin({
                 const scope = (findOption<string>(args, "scope") ?? "server") as "server" | "channel";
                 const includeReplies = findOption<boolean>(args, "includereplies") ?? true;
 
-                await startAnalysis({
+                await startUserAnalysis({
                     userId,
                     msgCount,
                     skip,
@@ -445,13 +616,66 @@ export default definePlugin({
             }
         },
         {
+            name: "analysechannel",
+            description: "Analyze all participants in a channel or thread (default: last 250 messages)",
+            inputType: ApplicationCommandInputType.BUILT_IN,
+            options: [
+                {
+                    name: "channel",
+                    description: "Channel or thread to analyze (defaults to current channel)",
+                    type: ApplicationCommandOptionType.CHANNEL,
+                    required: false
+                },
+                {
+                    name: "channelid",
+                    description: "Optional raw channel/thread ID (overrides channel picker)",
+                    type: ApplicationCommandOptionType.STRING,
+                    required: false
+                },
+                {
+                    name: "skip",
+                    description: "Skip the most recent X messages in the channel (default: 0, max: 5000)",
+                    type: ApplicationCommandOptionType.INTEGER,
+                    required: false
+                },
+                {
+                    name: "msgcount",
+                    description: "Number of messages to analyze (default: 250, max: 250)",
+                    type: ApplicationCommandOptionType.INTEGER,
+                    required: false
+                }
+            ],
+
+            async execute(args, ctx) {
+                const rawChannelId = findOption<string>(args, "channelid")?.trim();
+                const pickedChannelId = findOption<string>(args, "channel");
+                const targetChannelId = rawChannelId || pickedChannelId || ctx.channel.id;
+
+                if (!/^\d{17,20}$/.test(targetChannelId)) {
+                    sendBotMessage(ctx.channel.id, { content: "Invalid channel ID. Provide a numeric Discord channel/thread ID or use the channel picker." });
+                    return;
+                }
+
+                const rawCount = findOption<number>(args, "msgcount") ?? 250;
+                const msgCount = Math.min(250, Math.max(1, Math.floor(rawCount)));
+                const rawSkip = findOption<number>(args, "skip") ?? 0;
+                const skip = Math.min(5000, Math.max(0, Math.floor(rawSkip)));
+
+                await startChannelAnalysis({
+                    channelId: targetChannelId,
+                    msgCount,
+                    skip
+                });
+            }
+        },
+        {
             name: "lastanalysis",
-            description: "Reopen recent /analysebehavior results (up to last 5 runs)",
+            description: "Reopen recent analysis results (up to last 5 runs)",
             inputType: ApplicationCommandInputType.BUILT_IN,
             execute(_args, ctx) {
                 if (analysisHistory.length === 0) {
                     sendBotMessage(ctx.channel.id, {
-                        content: "No previous analysis in this session yet. Run `/analysebehavior` or right-click a user first."
+                        content: "No previous analysis in this session yet. Run `/analysebehavior`, `/analysechannel`, or right-click a user/channel first."
                     });
                     return;
                 }

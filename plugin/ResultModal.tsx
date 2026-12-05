@@ -81,7 +81,7 @@ function renderTranscriptLines(transcript: string) {
                 if (line.trim() === "---") {
                     return <hr key={idx} className="vc-ab-tx-divider" />;
                 }
-                if (line.startsWith("# ") || line.startsWith("Target:") || line.startsWith("Scope:") || line.startsWith("Skipped Most Recent:") || line.startsWith("Messages Analyzed:")) {
+                if (line.startsWith("# ") || line.startsWith("Target:") || line.startsWith("Scope:") || line.startsWith("Channel:") || line.startsWith("Participants:") || line.startsWith("Skipped Most Recent:") || line.startsWith("Messages Analyzed:")) {
                     return <div key={idx} className="vc-ab-tx-header">{line}</div>;
                 }
                 if (line.trimStart().startsWith("↳ Replying to ")) {
