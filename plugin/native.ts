@@ -5,6 +5,8 @@
  */
 
 import { IpcMainInvokeEvent } from "electron";
+import * as http from "node:http";
+import * as https from "node:https";
 
 export interface LlmResult {
     ok: boolean;
@@ -126,6 +128,46 @@ export async function analyzeWithGemini(
     return { ok: false, text: "", error: primaryRes.error };
 }
 
+function postJsonStream(
+    targetUrl: string,
+    payload: string,
+    timeoutMs: number
+): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+        const parsed = new URL(targetUrl);
+        const client = parsed.protocol === "https:" ? https : http;
+
+        const req = client.request(
+            parsed,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Content-Length": Buffer.byteLength(payload)
+                }
+            },
+            res => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.on("end", () => {
+                    resolve({
+                        status: res.statusCode ?? 0,
+                        body: Buffer.concat(chunks).toString("utf8")
+                    });
+                });
+                res.on("error", reject);
+            }
+        );
+
+        req.setTimeout(timeoutMs, () => {
+            req.destroy(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
+        });
+        req.on("error", reject);
+        req.write(payload);
+        req.end();
+    });
+}
+
 export async function analyzeWithOllama(
     _: IpcMainInvokeEvent,
     baseUrl: string,
@@ -139,41 +181,61 @@ export async function analyzeWithOllama(
     const contextSize = Number.isFinite(numCtx) && numCtx >= 2048 ? Math.floor(numCtx) : 32768;
 
     try {
-        const res = await fetch(`${cleanUrl}/api/chat`, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                model: cleanModel,
-                stream: false,
-                options: {
-                    num_ctx: contextSize,
-                    temperature: 0.2
-                },
-                messages: [
-                    { role: "system", content: systemPrompt },
-                    { role: "user", content: userContent }
-                ]
-            })
+        // Use node:http/https + stream: true with a 30-min timeout to bypass Node fetch's 5-min headersTimeout
+        const payload = JSON.stringify({
+            model: cleanModel,
+            stream: true,
+            options: {
+                num_ctx: contextSize,
+                temperature: 0.2
+            },
+            messages: [
+                { role: "system", content: systemPrompt },
+                { role: "user", content: userContent }
+            ]
         });
 
-        const data = await res.json() as any;
+        const { status, body } = await postJsonStream(`${cleanUrl}/api/chat`, payload, 30 * 60 * 1000);
 
-        if (!res.ok) {
-            const msg = data?.error || `HTTP ${res.status}`;
-            return { ok: false, text: "", error: `Ollama API error: ${msg}` };
+        if (status < 200 || status >= 300) {
+            try {
+                const errObj = JSON.parse(body);
+                return { ok: false, text: "", error: `Ollama API error (HTTP ${status}): ${errObj?.error || body}` };
+            } catch {
+                return { ok: false, text: "", error: `Ollama API error (HTTP ${status}): ${body}` };
+            }
         }
 
-        const text = data?.message?.content?.trim() || "";
+        let content = "";
+        let lastError = "";
+        for (const line of body.split("\n")) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            try {
+                const chunk = JSON.parse(trimmed) as any;
+                if (chunk?.error) lastError = String(chunk.error);
+                if (chunk?.message?.content) content += chunk.message.content;
+            } catch {
+                // Ignore partial/malformed trailing line
+            }
+        }
+
+        if (lastError && !content.trim()) {
+            return { ok: false, text: "", error: `Ollama API error: ${lastError}` };
+        }
+
+        const text = content.trim();
         if (!text) {
             return { ok: false, text: "", error: "Ollama returned an empty response." };
         }
 
         return { ok: true, text, usedModel: cleanModel };
-    } catch (err) {
+    } catch (err: any) {
+        const detail = err?.cause ? `${err} (${err.cause})` : String(err);
         return {
             ok: false,
             text: "",
-            error: `Ollama request failed (${cleanUrl}): ${String(err)}. Is Ollama running?`
+            error: `Ollama request failed (${cleanUrl}): ${detail}. Is Ollama running?`
         };
     }
 }
