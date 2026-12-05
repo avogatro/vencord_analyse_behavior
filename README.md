@@ -14,12 +14,26 @@ Nothing is ever posted to Discord—the analysis is displayed in a themed local 
   * `defaultSkill.ts` — Built-in 3-axis bad-faith debate analysis skill (Epistemic Bad Faith, Rhetorical Sophistry, Psychological Manipulation).
   * `native.ts` — Electron main-process HTTP client for Gemini, Ollama, Claude, and OpenAI-Compatible APIs.
   * `ResultModal.tsx` & `styles.css` — Discord-themed modal UI with Markdown report rendering, formatted transcript view, copy actions, and **Resend**.
+* `installer/` — Zero-compile install/uninstall helpers (`install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `install.sh`).
+* `.github/workflows/release.yml` — GitHub Actions workflow that builds a prebuilt `AnalyseBehavior-Vencord.zip` release.
 * `sync_to_vencord.ps1` — Copies `plugin/` into `<VencordPath>\src\userplugins\analyseBehavior` and optionally runs `pnpm build`.
 * `agent.md` — Project concept, architecture, and progress log.
 
 ---
 
-## First-Time Setup (From-Source Vencord)
+## Option 1: Prebuilt Install (No Compiling Required)
+1. Download **`AnalyseBehavior-Vencord.zip`** from the **[Releases](../../releases)** page.
+2. Extract it to a **permanent** folder (for example `C:\Vencord-AnalyseBehavior`). *(Do not delete this folder after installing—Discord loads the plugin directly from its `dist\` subfolder.)*
+3. Run the installer:
+   * **Windows:** Double-click **`install.cmd`** (or run `.\install.ps1` in PowerShell).
+   * **macOS / Linux:** Run `chmod +x install.sh && ./install.sh`.
+4. Choose your Discord installation when prompted, then completely restart Discord and enable **AnalyseBehavior** under **Settings → Vencord → Plugins**.
+
+*(To remove it later, run **`uninstall.cmd`** / `.\uninstall.ps1` or `./install.sh uninstall`.)*
+
+---
+
+## Option 2: First-Time Setup (From-Source Vencord)
 Custom `userplugins` require a from-source Vencord build rather than the prebuilt installer.
 
 > **Important (Windows):** Clone Vencord onto a **local NTFS drive** (such as `C:\dev\Vencord`), **not** inside a cloud-synced virtual drive (Google Drive / OneDrive), because virtual filesystems often break `pnpm` symlinks with `EPERM`.
@@ -81,3 +95,13 @@ Custom `userplugins` require a from-source Vencord build rather than the prebuil
 4. **Reopen, History, Save & Resend:**
    * Run **`/lastanalysis`** anytime to reopen and switch between your last **5** analyses (even while running in the background).
    * Click **Save .md** to download the Markdown report, or **Resend** / **Resend to LLM** if an LLM request errors.
+
+---
+
+## Publishing a Prebuilt Release (Maintainers)
+* **Automatic tag release:**
+  ```powershell
+  git tag v1.0.0
+  git push origin v1.0.0
+  ```
+* **Manual rolling build:** Open the **Actions** tab on GitHub → **Build Prebuilt Vencord Release** → **Run workflow**.

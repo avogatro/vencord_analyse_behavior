@@ -52,6 +52,7 @@ Build a **read-only, client-side Vencord plugin** (`AnalyseBehavior`) to analyze
 * [x] Upgraded skill to 3-axis rubric with Initiated vs. Reciprocated split scoring (proportional pushback not penalized) + `SkillPromptEditor` reset button + `customFocus`.
 * [x] Added `/analysechannel` (`channel`, `channelid`, `skip`, `msgcount`), `/channels/{id}/messages` sequential paging, `DEFAULT_CHANNEL_ANALYSIS_SKILL`, and right-click **Analyse Channel** (`channel-context`, `thread-context`, `gdm-context`) menus.
 * [x] Added Claude (`/v1/messages`) and universal OpenAI-Compatible (`/chat/completions`) provider support with quick presets for LM Studio, OpenAI, DeepSeek, Kimi, and MiniMax.
+* [x] Added `.github/workflows/release.yml` and cross-platform zero-compile `installer/` scripts (`install.cmd`, `install.ps1`, `uninstall.cmd`, `uninstall.ps1`, `install.sh`).
 
 ### Remaining / Potential Future Ideas
 * Optional chunked map-reduce mode for analyzing >250 messages or smaller local context windows.
