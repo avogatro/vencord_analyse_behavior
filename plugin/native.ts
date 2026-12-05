@@ -17,6 +17,59 @@ export interface LlmResult {
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const RETRYABLE_STATUSES = new Set([429, 500, 502, 503, 504]);
+const STREAM_TIMEOUT_MS = 30 * 60 * 1000;
+
+function postJsonStream(
+    targetUrl: string,
+    payload: string,
+    timeoutMs: number,
+    extraHeaders: Record<string, string> = {}
+): Promise<{ status: number; body: string }> {
+    return new Promise((resolve, reject) => {
+        const parsed = new URL(targetUrl);
+        const client = parsed.protocol === "https:" ? https : http;
+
+        const req = client.request(
+            parsed,
+            {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Content-Length": String(Buffer.byteLength(payload)),
+                    ...extraHeaders
+                }
+            },
+            res => {
+                const chunks: Buffer[] = [];
+                res.on("data", (chunk: Buffer) => chunks.push(chunk));
+                res.on("end", () => {
+                    resolve({
+                        status: res.statusCode ?? 0,
+                        body: Buffer.concat(chunks).toString("utf8")
+                    });
+                });
+                res.on("error", reject);
+            }
+        );
+
+        req.setTimeout(timeoutMs, () => {
+            req.destroy(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
+        });
+        req.on("error", reject);
+        req.write(payload);
+        req.end();
+    });
+}
+
+function extractApiError(status: number, body: string, providerLabel: string): string {
+    try {
+        const parsed = JSON.parse(body);
+        const msg = parsed?.error?.message || parsed?.error || parsed?.message || body;
+        return `${providerLabel} API error (HTTP ${status}): ${typeof msg === "string" ? msg : JSON.stringify(msg)}`;
+    } catch {
+        return `${providerLabel} API error (HTTP ${status}): ${body.slice(0, 500)}`;
+    }
+}
 
 async function callGeminiOnce(
     apiKey: string,
@@ -128,46 +181,6 @@ export async function analyzeWithGemini(
     return { ok: false, text: "", error: primaryRes.error };
 }
 
-function postJsonStream(
-    targetUrl: string,
-    payload: string,
-    timeoutMs: number
-): Promise<{ status: number; body: string }> {
-    return new Promise((resolve, reject) => {
-        const parsed = new URL(targetUrl);
-        const client = parsed.protocol === "https:" ? https : http;
-
-        const req = client.request(
-            parsed,
-            {
-                method: "POST",
-                headers: {
-                    "Content-Type": "application/json",
-                    "Content-Length": Buffer.byteLength(payload)
-                }
-            },
-            res => {
-                const chunks: Buffer[] = [];
-                res.on("data", (chunk: Buffer) => chunks.push(chunk));
-                res.on("end", () => {
-                    resolve({
-                        status: res.statusCode ?? 0,
-                        body: Buffer.concat(chunks).toString("utf8")
-                    });
-                });
-                res.on("error", reject);
-            }
-        );
-
-        req.setTimeout(timeoutMs, () => {
-            req.destroy(new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s`));
-        });
-        req.on("error", reject);
-        req.write(payload);
-        req.end();
-    });
-}
-
 export async function analyzeWithOllama(
     _: IpcMainInvokeEvent,
     baseUrl: string,
@@ -195,15 +208,10 @@ export async function analyzeWithOllama(
             ]
         });
 
-        const { status, body } = await postJsonStream(`${cleanUrl}/api/chat`, payload, 30 * 60 * 1000);
+        const { status, body } = await postJsonStream(`${cleanUrl}/api/chat`, payload, STREAM_TIMEOUT_MS);
 
         if (status < 200 || status >= 300) {
-            try {
-                const errObj = JSON.parse(body);
-                return { ok: false, text: "", error: `Ollama API error (HTTP ${status}): ${errObj?.error || body}` };
-            } catch {
-                return { ok: false, text: "", error: `Ollama API error (HTTP ${status}): ${body}` };
-            }
+            return { ok: false, text: "", error: extractApiError(status, body, "Ollama") };
         }
 
         let content = "";
@@ -236,6 +244,210 @@ export async function analyzeWithOllama(
             ok: false,
             text: "",
             error: `Ollama request failed (${cleanUrl}): ${detail}. Is Ollama running?`
+        };
+    }
+}
+
+export async function analyzeWithOpenAICompat(
+    _: IpcMainInvokeEvent,
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    systemPrompt: string,
+    userContent: string
+): Promise<LlmResult> {
+    const cleanBase = (baseUrl.trim() || "http://localhost:1234/v1").replace(/\/+$/, "");
+    const cleanModel = model.trim();
+    if (!cleanModel) {
+        return { ok: false, text: "", error: "Model name is empty for OpenAI-Compatible provider." };
+    }
+
+    const endpoint = cleanBase.endsWith("/chat/completions")
+        ? cleanBase
+        : `${cleanBase}/chat/completions`;
+
+    const headers: Record<string, string> = {};
+    if (apiKey.trim()) {
+        headers.Authorization = `Bearer ${apiKey.trim()}`;
+    }
+
+    try {
+        const payload = JSON.stringify({
+            model: cleanModel,
+            stream: true,
+            temperature: 0.2,
+            messages: [
+                { role: "system", content: systemPrompt },
+                { role: "user", content: userContent }
+            ]
+        });
+
+        const { status, body } = await postJsonStream(endpoint, payload, STREAM_TIMEOUT_MS, headers);
+
+        if (status < 200 || status >= 300) {
+            return { ok: false, text: "", error: extractApiError(status, body, "OpenAI-Compatible") };
+        }
+
+        // Parse SSE stream (data: {...})
+        let content = "";
+        let streamError = "";
+        let sawSse = false;
+
+        for (const rawLine of body.split("\n")) {
+            const line = rawLine.trim();
+            if (!line.startsWith("data:")) continue;
+            sawSse = true;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr || jsonStr === "[DONE]") continue;
+
+            try {
+                const chunk = JSON.parse(jsonStr) as any;
+                if (chunk?.error?.message) streamError = String(chunk.error.message);
+                const delta = chunk?.choices?.[0]?.delta?.content;
+                if (typeof delta === "string") {
+                    content += delta;
+                } else if (Array.isArray(delta)) {
+                    content += delta.map((p: any) => p?.text ?? "").join("");
+                }
+            } catch {
+                // Ignore non-JSON SSE line
+            }
+        }
+
+        // Fallback if endpoint returned a single non-streamed JSON object
+        if (!sawSse && body.trim().startsWith("{")) {
+            try {
+                const parsed = JSON.parse(body) as any;
+                if (parsed?.error?.message) streamError = String(parsed.error.message);
+                const msgContent = parsed?.choices?.[0]?.message?.content;
+                if (typeof msgContent === "string") {
+                    content = msgContent;
+                } else if (Array.isArray(msgContent)) {
+                    content = msgContent.map((p: any) => p?.text ?? "").join("");
+                }
+            } catch {
+                // Ignore
+            }
+        }
+
+        if (streamError && !content.trim()) {
+            return { ok: false, text: "", error: `OpenAI-Compatible error: ${streamError}` };
+        }
+
+        const text = content.trim();
+        if (!text) {
+            return { ok: false, text: "", error: `Endpoint (${endpoint}) returned an empty response.` };
+        }
+
+        return { ok: true, text, usedModel: cleanModel };
+    } catch (err: any) {
+        const detail = err?.cause ? `${err} (${err.cause})` : String(err);
+        return {
+            ok: false,
+            text: "",
+            error: `OpenAI-Compatible request failed (${endpoint}): ${detail}`
+        };
+    }
+}
+
+export async function analyzeWithClaude(
+    _: IpcMainInvokeEvent,
+    baseUrl: string,
+    apiKey: string,
+    model: string,
+    systemPrompt: string,
+    userContent: string
+): Promise<LlmResult> {
+    const cleanKey = apiKey.trim();
+    if (!cleanKey) {
+        return { ok: false, text: "", error: "Claude API key is empty. Set it in AnalyseBehavior plugin settings." };
+    }
+
+    const cleanBase = (baseUrl.trim() || "https://api.anthropic.com").replace(/\/+$/, "");
+    const endpoint = cleanBase.endsWith("/messages")
+        ? cleanBase
+        : cleanBase.endsWith("/v1")
+            ? `${cleanBase}/messages`
+            : `${cleanBase}/v1/messages`;
+    const cleanModel = model.trim() || "claude-sonnet-5-5";
+
+    try {
+        const payload = JSON.stringify({
+            model: cleanModel,
+            max_tokens: 8192,
+            temperature: 0.2,
+            stream: true,
+            system: systemPrompt,
+            messages: [
+                { role: "user", content: userContent }
+            ]
+        });
+
+        const { status, body } = await postJsonStream(endpoint, payload, STREAM_TIMEOUT_MS, {
+            "x-api-key": cleanKey,
+            "anthropic-version": "2023-06-01"
+        });
+
+        if (status < 200 || status >= 300) {
+            return { ok: false, text: "", error: extractApiError(status, body, "Claude") };
+        }
+
+        let content = "";
+        let streamError = "";
+        let sawSse = false;
+
+        for (const rawLine of body.split("\n")) {
+            const line = rawLine.trim();
+            if (!line.startsWith("data:")) continue;
+            sawSse = true;
+            const jsonStr = line.slice(5).trim();
+            if (!jsonStr || jsonStr === "[DONE]") continue;
+
+            try {
+                const evt = JSON.parse(jsonStr) as any;
+                if (evt?.type === "error" || evt?.error) {
+                    streamError = String(evt?.error?.message || evt?.error || "Unknown stream error");
+                }
+                if (evt?.type === "content_block_delta" && evt?.delta?.type === "text_delta" && evt?.delta?.text) {
+                    content += evt.delta.text;
+                }
+            } catch {
+                // Ignore
+            }
+        }
+
+        // Fallback for non-streamed JSON response
+        if (!sawSse && body.trim().startsWith("{")) {
+            try {
+                const parsed = JSON.parse(body) as any;
+                if (parsed?.error?.message) streamError = String(parsed.error.message);
+                if (Array.isArray(parsed?.content)) {
+                    content = parsed.content
+                        .filter((b: any) => b?.type === "text" && b?.text)
+                        .map((b: any) => b.text)
+                        .join("");
+                }
+            } catch {
+                // Ignore
+            }
+        }
+
+        if (streamError && !content.trim()) {
+            return { ok: false, text: "", error: `Claude error: ${streamError}` };
+        }
+
+        const text = content.trim();
+        if (!text) {
+            return { ok: false, text: "", error: "Claude returned an empty response." };
+        }
+
+        return { ok: true, text, usedModel: cleanModel };
+    } catch (err: any) {
+        const detail = err?.cause ? `${err} (${err.cause})` : String(err);
+        return {
+            ok: false,
+            text: "",
+            error: `Claude request failed (${endpoint}): ${detail}`
         };
     }
 }

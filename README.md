@@ -1,6 +1,6 @@
 # Vencord AnalyseBehavior Plugin
 
-A local-only Vencord userplugin that adds `/analysebehavior`, `/analysechannel`, and `/lastanalysis` to Discord so you can analyze a user's messages or an entire channel/thread for bad-faith debate tactics using **Gemini API** or **Ollama**.
+A local-only Vencord userplugin that adds `/analysebehavior`, `/analysechannel`, and `/lastanalysis` to Discord so you can analyze a user's messages or an entire channel/thread for bad-faith debate tactics using **Gemini**, **Ollama**, **Claude**, or any **OpenAI-Compatible** provider (**LM Studio**, **OpenAI**, **DeepSeek**, **Kimi**, **MiniMax**, etc.).
 
 Nothing is ever posted to Discord—the analysis is displayed in a themed local popup modal with **Analysis Report** (rendered Markdown), **Raw Transcript**, **Copy Report**, **Copy Transcript**, and **Resend / Retry** buttons.
 
@@ -12,7 +12,7 @@ Nothing is ever posted to Discord—the analysis is displayed in a themed local 
   * `fetcher.ts` — Discord search pagination (`author_id`, `replied_to_user_id`), missing reply-parent resolution (`MessageStore` + `around` `limit: 25`), and preceding channel message context (`20` min window).
   * `formatter.ts` — Chronological transcript builder, `@mention` resolution, and optional username anonymization.
   * `defaultSkill.ts` — Built-in 3-axis bad-faith debate analysis skill (Epistemic Bad Faith, Rhetorical Sophistry, Psychological Manipulation).
-  * `native.ts` — Electron main-process HTTP client for Gemini API and Ollama.
+  * `native.ts` — Electron main-process HTTP client for Gemini, Ollama, Claude, and OpenAI-Compatible APIs.
   * `ResultModal.tsx` & `styles.css` — Discord-themed modal UI with Markdown report rendering, formatted transcript view, copy actions, and **Resend**.
 * `sync_to_vencord.ps1` — Copies `plugin/` into `<VencordPath>\src\userplugins\analyseBehavior` and optionally runs `pnpm build`.
 * `agent.md` — Project concept, architecture, and progress log.
@@ -48,9 +48,11 @@ Custom `userplugins` require a from-source Vencord build rather than the prebuil
 
 ## Usage
 1. Open **Discord Settings → Vencord → Plugins**, enable **AnalyseBehavior**, and click its ⚙️ icon to configure:
-   * **Provider:** `Gemini API` or `Ollama (Local)`
-   * **Gemini API Key, Model & Fallback** (default: `gemini-3.8-flash`, fallback: `gemini-3.5-flash-lite` on 503/429)
-   * **Ollama URL, Model & Context (`num_ctx`)** (defaults: `http://localhost:11434`, `gemma4:latest`, `32768`)
+   * **Provider:** `Gemini API`, `Ollama (Local)`, `Claude (Anthropic)`, or `OpenAI-Compatible`
+   * **Gemini API:** Key, Model (`gemini-3.8-flash`), Fallback (`gemini-3.5-flash-lite` on 503/429)
+   * **Ollama (Local):** URL (`http://localhost:11434`), Model (`gemma4:latest`, `qwen3.6:35b-a3b`), Context (`num_ctx`, default `32768`)
+   * **Claude (Anthropic):** API Key, Model (`claude-sonnet-5-5`), optional Base URL (`https://api.anthropic.com`)
+   * **OpenAI-Compatible:** One-click presets for **LM Studio**, **OpenAI**, **DeepSeek**, **Kimi (Global/CN)**, and **MiniMax**, or any custom Base URL + API Key + Model.
    * **Anonymize Usernames** (replaces names with `TargetUser`, `OtherUser_1`, etc.)
    * **Custom Focus (Optional):** Short extra rules appended to the skill prompt.
    * **User & Channel Analysis Skills:** Both `/analysebehavior` and `/analysechannel` prompts are editable in settings, each with a **Reset to Built-in Default** button.

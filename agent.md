@@ -8,7 +8,7 @@ Build a **read-only, client-side Vencord plugin** (`AnalyseBehavior`) to analyze
 * **No Server Bot Required:** Uses the user's own Discord client session via Vencord.
 * **Full Context (Including Blocked/Ignored & Non-Reply Answers):** Uses Discord's search API (`author_id` + `replied_to_user_id`), `MessageStore`, and `around` channel fetches (`limit: 25`), so blocked/ignored messages, stripped `referenced_message` parents, and preceding non-reply messages are all captured.
 * **Editable 3-Axis "Skill" Rubric:** Stored in plugin settings with a one-click **Reset to Built-in Default** button and an optional **Custom Focus** field.
-* **Dual LLM Support:** Supports both **Google Gemini API** (cloud) and **Ollama** (local, privacy-preserving, with configurable `num_ctx`).
+* **Multi-Provider LLM Support:** Supports **Google Gemini API**, **Ollama** (local), **Claude (Anthropic)**, and a universal **OpenAI-Compatible** client with presets for **LM Studio**, **OpenAI**, **DeepSeek**, **Kimi (Moonshot)**, and **MiniMax** (plus any custom Base URL).
 
 ---
 
@@ -36,7 +36,7 @@ Build a **read-only, client-side Vencord plugin** (`AnalyseBehavior`) to analyze
    * Resolves immediately preceding non-reply channel messages from other users within `20` minutes (skipping same-author bursts within `3` minutes, up to `25` requests).
    * Fetches incoming replies via `replied_to_user_id` bounded to the target window (`min_id` / `max_id`).
 2. **Format (`plugin/formatter.ts`):** Chronological timeline with `#channel`, timestamps, `↳ Replying to`, `↑ Preceding msg`, `↩ Reply from`, `@mention` resolution, `[Edited]`, `[Attachment]`, `[Embed]`, and optional username anonymization.
-3. **Analyze (`plugin/native.ts`):** Runs in Electron's Node.js main process to bypass Discord CSP/CORS and calls Gemini (`generateContent`) or Ollama (`/api/chat`).
+3. **Analyze (`plugin/native.ts`):** Runs in Electron's Node.js main process to bypass Discord CSP/CORS and calls Gemini (`generateContent`), Ollama (`/api/chat`), Claude (`/v1/messages`), or OpenAI-Compatible (`/chat/completions`), all with streaming/30-min timeouts where applicable.
 4. **Display (`plugin/ResultModal.tsx` & `plugin/styles.css`):** Discord-themed modal rendering Markdown reports (`Parser.parse`), color-coded transcripts, **Copy Report**, **Copy Transcript**, and **Resend / Retry** (reuses cached transcript with latest settings).
 
 ---
@@ -51,6 +51,7 @@ Build a **read-only, client-side Vencord plugin** (`AnalyseBehavior`) to analyze
 * [x] Added missing-parent resolution (`around` `limit: 25`), `@mention` resolution, preceding channel context (`↑ Preceding msg`), and follow-up context (`↓ Next msg`).
 * [x] Upgraded skill to 3-axis rubric with Initiated vs. Reciprocated split scoring (proportional pushback not penalized) + `SkillPromptEditor` reset button + `customFocus`.
 * [x] Added `/analysechannel` (`channel`, `channelid`, `skip`, `msgcount`), `/channels/{id}/messages` sequential paging, `DEFAULT_CHANNEL_ANALYSIS_SKILL`, and right-click **Analyse Channel** (`channel-context`, `thread-context`, `gdm-context`) menus.
+* [x] Added Claude (`/v1/messages`) and universal OpenAI-Compatible (`/chat/completions`) provider support with quick presets for LM Studio, OpenAI, DeepSeek, Kimi, and MiniMax.
 
 ### Remaining / Potential Future Ideas
 * Optional chunked map-reduce mode for analyzing >250 messages or smaller local context windows.
